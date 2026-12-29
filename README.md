@@ -1,4 +1,4 @@
-# OndaSense — ESP32 Wi-Fi Motion Detector
+# OndaSense - ESP32 Wi-Fi Motion Detector
 
 ### Detect movement using your existing Wi-Fi network.
 
@@ -29,31 +29,31 @@ OndaSense takes advantage of the wireless signals already surrounding us.
 
 This opens up possibilities beyond conventional motion detection.
 
-- **No additional sensing hardware** — Uses the ESP32's existing
+- **No additional sensing hardware** - Uses the ESP32's existing
   Wi-Fi radio to detect movement.
 
-- **No direct line of sight required** — Movement can potentially
+- **No direct line of sight required** - Movement can potentially
   be detected behind furniture, doors and other obstacles.
 
-- **Concealed installation** — The device can be installed inside
+- **Concealed installation** - The device can be installed inside
   suitable non-metallic enclosures or integrated into existing equipment.
 
-- **Detection through obstacles** — Under suitable conditions, Wi-Fi
+- **Detection through obstacles** - Under suitable conditions, Wi-Fi
   sensing can detect movement through walls and into adjacent rooms.
 
-- **Privacy-friendly monitoring** — No images, video or audio recordings
+- **Privacy-friendly monitoring** - No images, video or audio recordings
   are necessary.
 
-- **Independent of lighting conditions** — Works in daylight and
+- **Independent of lighting conditions** - Works in daylight and
   complete darkness.
 
-- **Independent of body heat** — Detection does not rely on temperature
+- **Independent of body heat** - Detection does not rely on temperature
   differences between people and their surroundings.
 
-- **Local processing** — Motion detection operates without an internet
+- **Local processing** - Motion detection operates without an internet
   connection or cloud-based processing.
 
-- **Software-based integration** — Compatible ESP32-based devices
+- **Software-based integration** - Compatible ESP32-based devices
   can potentially gain motion detection capabilities through a
   firmware update alone.
 
