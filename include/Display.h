@@ -39,10 +39,11 @@ void drawTotals() {
   char last[6];
   uint8_t peakHour = 0;
   time_t current = time(nullptr);
-  if (!lastMotionEpoch || current < 1700000000 || lastMotionEpoch > current)
+  const time_t lastMotion = lastMotionEpoch();
+  if (!lastMotion || current < 1700000000 || lastMotion > current)
     strlcpy(last, "--:--", sizeof(last));
   else {
-    int64_t localSeconds = int64_t(lastMotionEpoch) + CSI_UTC_OFFSET_SECONDS;
+    int64_t localSeconds = int64_t(lastMotion) + CSI_UTC_OFFSET_SECONDS;
     localSeconds %= 86400;
     if (localSeconds < 0) localSeconds += 86400;
     snprintf(last, sizeof last, "%02lu:%02lu",
@@ -140,7 +141,8 @@ void screenTouchLoop(uint32_t now) {
       screenPowerPressConsumed = true;
       digitalWrite(21, LOW);
     } else if (gesture == TouchGestureEvent::SHORT_RELEASE) {
-      displayView = (displayView + 1) % 5;
+      displayView = (displayView + 1) % 6;
+      history::requestedView = displayView;
       dirty = true;
     }
     return;
@@ -171,16 +173,23 @@ void screenLoop(uint32_t now) {
       digitalWrite(21, LOW);
     }
   }
-  static uint32_t lastHistoryBucket = 0;
+  static uint32_t lastPlotRevision = 0;
+  if (displayView) {
+    const uint32_t end = history::plotVersion();
+    if (end != lastPlotRevision) {
+      lastPlotRevision = end;
+      historyChanged = true;
+    }
+  }
   time_t clockNow = time(nullptr);
   bool timeValid = clockNow >= 1700000000;
   static bool lastTimeValid = false;
   if (timeValid != lastTimeValid) historyChanged = true;
   lastTimeValid = timeValid;
-  if (timeValid) {
-    uint32_t bucket = uint32_t(clockNow / 600);
-    if (lastHistoryBucket && bucket != lastHistoryBucket) historyChanged = true;
-    lastHistoryBucket = bucket;
+  static uint32_t axisMinute = 0;
+  if (displayView && timeValid && axisMinute != uint32_t(clockNow/60)) {
+    axisMinute = clockNow/60;
+    historyChanged = true;
   }
   if (displayView && historyChanged) graphDrawPending = true;
   static uint32_t lastStatsRefresh = 0;
@@ -209,6 +218,8 @@ void screenLoop(uint32_t now) {
       drawTotals();
       historyChanged = false;
     }
+    if (displayView && statsChanged && graphDrawPending && screenAwake && digitalRead(36))
+      drawAxes();
     if (graphDrawPending && screenAwake && digitalRead(36)) {
       graphDrawPending = !chart();
     }

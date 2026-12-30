@@ -1,340 +1,378 @@
 #pragma once
 #include <Arduino.h>
-#include <Preferences.h>
-#include <time.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
-#include <freertos/task.h>
-
-struct HistoryBucket {
-  uint32_t id = 0;
-  uint16_t count = 0;
-};
-constexpr unsigned historyBucketCount = 1152;
-constexpr unsigned legacyHistoryBucketCount = 144;
-constexpr uint32_t historyPersistIntervalMs = 30000;
-constexpr unsigned previousHistoryBucketCount = 1008;
-
-struct CompactHistory {
-  uint32_t newestId = 0;
-  uint16_t counts[historyBucketCount]{};
-};
-
-struct CompactHistoryV4 {
-  uint32_t newestId = 0;
-  uint16_t counts[previousHistoryBucketCount]{};
-};
-
-struct HistoryPersistResult {
-  uint32_t revision = 0;
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-  uint32_t durationUs = 0;
-  uint32_t bytesWritten = 0;
-#endif
-  bool success = false;
-};
-
-HistoryBucket history[historyBucketCount]{};
-Preferences historyStore;
-QueueHandle_t historyWriteQueue = nullptr;
-QueueHandle_t historyResultQueue = nullptr;
-CompactHistory historyPendingSnapshot{};
-uint32_t historyPendingRevision = 0;
-uint64_t historyPendingLastMotion = 0;
-bool historyDirty = false;
-bool historyWriteInFlight = false;
-bool historyWriterAvailable = false;
-time_t lastMotionEpoch = 0;
-bool historyChanged = false;
-uint32_t historyLastPersist = 0;
-uint32_t historyNextAttempt = 0;
-uint32_t historyRevision = 0;
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-uint32_t historyPersistLastDurationMs = 0;
-uint32_t historyPersistLastBytes = 0;
-uint32_t historyPersistFailureCount = 0;
-enum class HistoryPersistState : uint8_t { IDLE, PENDING, SAVED, FAILED, UNAVAILABLE };
-HistoryPersistState historyPersistState = HistoryPersistState::IDLE;
-
-const char *historyPersistStateName() {
-  switch (historyPersistState) {
-    case HistoryPersistState::IDLE: return historyDirty ? "DIRTY" : "IDLE";
-    case HistoryPersistState::PENDING: return "SAVING";
-    case HistoryPersistState::SAVED: return "SAVED";
-    case HistoryPersistState::FAILED: return "FAILED";
-    case HistoryPersistState::UNAVAILABLE: return "NO WRITER";
-  }
-  return "UNKNOWN";
-}
+#include <esp_littlefs.h>
+#include <esp_timer.h>
+#include <esp_partition.h>
+#include <esp_sntp.h>
+#include <sys/time.h>
+#include <atomic>
+#include "HistoryQuery.h"
+#ifdef CYD
+#include <lwip/sockets.h>
+#include <WiFi.h>
 #endif
 
-void makeCompactHistory(CompactHistory &compact) {
-  uint32_t newest = lastMotionEpoch >= 1700000000
-      ? uint32_t(lastMotionEpoch / 600) : 0U;
-  if (!newest) {
-    for (const auto &bucket : history) {
-      if (bucket.count && bucket.id > newest) newest = bucket.id;
-    }
-  }
-  compact.newestId = newest;
-  for (unsigned age = 0; age < historyBucketCount; ++age) {
-    const uint32_t id = newest - age;
-    const HistoryBucket &bucket = history[id % historyBucketCount];
-    compact.counts[age] = bucket.id == id ? bucket.count : 0U;
-  }
+namespace history {
+struct Plot {
+  uint32_t end = 0;
+  uint8_t view = 0;
+  uint16_t values[maxBins]{};
+};
+constexpr uint16_t noData = UINT16_MAX;
+
+static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+static Statistics published;
+static Plot screenPlot;
+static std::atomic<uint32_t> clockMinute{0}, droppedWrites{0}, droppedSamples{0};
+static std::atomic<uint8_t> requestedView{0};
+static uint32_t plotRevision = 0;
+static std::atomic<uint32_t> syncCount{0};
+static std::atomic<bool> allowExpiry{false};
+static std::atomic<bool> resetRequested{false};
+static QueueHandle_t writes = nullptr;
+static uint32_t lastLiveMotion = 0;
+static Sample pending[16];
+static unsigned pendingCount = 0;
+static bool lostSamples = false;
+static void enqueue(const Completed &item) {
+  if (!writes || xQueueSend(writes, &item, 0) != pdTRUE)
+    ++droppedWrites;
+}
+static Recorder recorder(enqueue);
+
+inline Statistics statistics() {
+  portENTER_CRITICAL(&lock);
+  Statistics result = published;
+  portEXIT_CRITICAL(&lock);
+  result.failures += droppedWrites.load();
+  return result;
 }
 
-void restoreCompactHistory(const CompactHistory &compact) {
-  memset(history, 0, sizeof history);
-  for (unsigned age = 0; age < historyBucketCount; ++age) {
-    const uint32_t id = compact.newestId - age;
-    history[id % historyBucketCount] = {id, compact.counts[age]};
-  }
+inline uint32_t plotVersion() {
+  portENTER_CRITICAL(&lock);
+  uint32_t end = plotRevision;
+  portEXIT_CRITICAL(&lock);
+  return end;
 }
 
-void historyWriterTask(void *) {
-  Preferences writer;
-  const bool opened = writer.begin("motion", false);
-  uint8_t request = 0;
-  for (;;) {
-    if (xQueueReceive(historyWriteQueue, &request, portMAX_DELAY) != pdTRUE) continue;
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-    const uint32_t started = micros();
+inline void requestPlot(uint8_t view, Plot &output) {
+  requestedView = view;
+  portENTER_CRITICAL(&lock);
+  output = screenPlot;
+  portEXIT_CRITICAL(&lock);
+}
+
+inline void publish(const Statistics &stats) {
+  portENTER_CRITICAL(&lock);
+  if (published.status != stats.status) ++plotRevision;
+  published = stats;
+  portEXIT_CRITICAL(&lock);
+}
+
+inline void reset() {
+  recorder.reset();
+  pendingCount = 0;
+  clockMinute = 0;
+  lastLiveMotion = 0;
+  resetRequested = true;
+}
+
+} // namespace history
+#ifdef CYD
+#include "HistoryTransfer.h"
 #endif
-    size_t bytes = 0;
-    bool success = opened;
-    if (success) {
-      bytes = writer.putBytes("histv5", &historyPendingSnapshot,
-                              sizeof(historyPendingSnapshot));
-      success = bytes == sizeof(historyPendingSnapshot);
-    }
-    if (success) {
-      success = writer.putULong64("lastMotion", historyPendingLastMotion) == sizeof(uint64_t);
-    }
-    if (success) {
-      success = writer.putUChar("histVer", 5U) == 1U;
-    }
-    if (success && writer.isKey("histv4")) writer.remove("histv4");
-    if (success && writer.isKey("histv3")) writer.remove("histv3");
-    if (success && writer.isKey("histv2")) writer.remove("histv2");
 
-    HistoryPersistResult result;
-    result.revision = historyPendingRevision;
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-    result.durationUs = micros() - started;
-    result.bytesWritten = static_cast<uint32_t>(bytes);
-#endif
-    result.success = success;
-    xQueueSend(historyResultQueue, &result, portMAX_DELAY);
-  }
+namespace history {
+static const esp_partition_t *historyPartition() {
+  auto *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                             ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
+  return partition && partition->address == 0x290000 && partition->size == 0x160000
+             ? partition : nullptr;
 }
 
-bool historyStartWriter() {
-  historyWriteQueue = xQueueCreate(1, sizeof(uint8_t));
-  historyResultQueue = xQueueCreate(1, sizeof(HistoryPersistResult));
-  if (!historyWriteQueue || !historyResultQueue) {
-    if (historyWriteQueue) vQueueDelete(historyWriteQueue);
-    if (historyResultQueue) vQueueDelete(historyResultQueue);
-    historyWriteQueue = nullptr;
-    historyResultQueue = nullptr;
-    return false;
-  }
-  if (xTaskCreate(historyWriterTask, "history-nvs", 6144, nullptr,
-                  tskIDLE_PRIORITY + 1, nullptr) != pdPASS) {
-    vQueueDelete(historyWriteQueue);
-    vQueueDelete(historyResultQueue);
-    historyWriteQueue = nullptr;
-    historyResultQueue = nullptr;
-    return false;
+// Only a completely erased partition is safe to provision automatically.
+// A failed read or even one programmed byte rules out initialization.
+static bool blankPartition(const esp_partition_t *partition) {
+  uint8_t bytes[512];
+  for (size_t offset = 0; offset < partition->size; offset += sizeof bytes) {
+    if (esp_partition_read(partition, offset, bytes, sizeof bytes) != ESP_OK ||
+        !erasedBlock(bytes, sizeof bytes))
+      return false;
+    if ((offset + sizeof bytes) % 16384 == 0) vTaskDelay(1);
   }
   return true;
 }
 
-void historyBegin() {
-  historyStore.begin("motion", false);
-  lastMotionEpoch = time_t(historyStore.getULong64("lastMotion", 0));
-  const size_t compactSize = historyStore.getBytesLength("histv5");
-  bool compactLoaded = false;
-  if (historyStore.getUChar("histVer", 0) == 5 &&
-      compactSize == sizeof(CompactHistory)) {
-    static CompactHistory compact;
-    if (historyStore.getBytes("histv5", &compact, sizeof compact) == sizeof compact) {
-      restoreCompactHistory(compact);
-      compactLoaded = true;
-    }
-  }
-  if (!compactLoaded && historyStore.getUChar("histVer", 0) == 4 &&
-      historyStore.getBytesLength("histv4") == sizeof(CompactHistoryV4)) {
-    CompactHistoryV4 compact;
-    if (historyStore.getBytes("histv4", &compact, sizeof compact) == sizeof compact) {
-      memset(history, 0, sizeof history);
-      for (unsigned age = 0; age < previousHistoryBucketCount; ++age) {
-        const uint32_t id = compact.newestId - age;
-        history[id % historyBucketCount] = {id, compact.counts[age]};
+static void storageTask(void *) {
+  Statistics stats;
+  Index index;
+  const auto *partition = historyPartition();
+  bool mounted = false;
+  uint32_t lastDay = 0, pendingEnd = 0, retryAt = 0;
+  Completed item{};
+  bool retry = false;
+#ifdef CYD
+  Query plot;
+  uint8_t activeView = 0;
+  uint32_t plotted = 0;
+#endif
+  for (;;) {
+    if (stats.status == Status::Starting) {
+      esp_vfs_littlefs_conf_t options{};
+      options.base_path = "/littlefs";
+      options.partition = partition;
+      options.grow_on_mount = true;
+      stats.mountError = partition ? esp_vfs_littlefs_register(&options) : ESP_ERR_NOT_FOUND;
+      if (partition && stats.mountError == ESP_FAIL &&
+          !esp_littlefs_partition_mounted(partition) && blankPartition(partition)) {
+        stats.formatAttempted = true;
+        stats.formatError = esp_littlefs_format_partition(partition);
+        if (stats.formatError == ESP_OK)
+          stats.mountError = esp_vfs_littlefs_register(&options);
+        else
+          ++stats.failures;
       }
-      compactLoaded = true;
-      historyDirty = true;
-      ++historyRevision;
-    }
-  }
-  bool oldHistoryLoaded = false;
-  if (!compactLoaded && historyStore.getBytesLength("histv3") ==
-      sizeof(HistoryBucket) * previousHistoryBucketCount) {
-    const size_t legacySize = sizeof(HistoryBucket) * previousHistoryBucketCount;
-    HistoryBucket *legacy = static_cast<HistoryBucket *>(malloc(legacySize));
-    if (legacy) {
-      oldHistoryLoaded = historyStore.getBytes("histv3", legacy, legacySize) == legacySize;
-      if (oldHistoryLoaded) {
-        memset(history, 0, sizeof history);
-        for (unsigned i = 0; i < previousHistoryBucketCount; ++i) {
-          const HistoryBucket &bucket = legacy[i];
-          if (bucket.id || bucket.count) history[bucket.id % historyBucketCount] = bucket;
-        }
-        historyDirty = true;
-        ++historyRevision;
-      }
-      free(legacy);
-    }
-  }
-  if (!compactLoaded && !oldHistoryLoaded) {
-    memset(history, 0, sizeof history);
-    if (historyStore.getBytesLength("histv2") ==
-        sizeof(HistoryBucket) * legacyHistoryBucketCount) {
-      HistoryBucket legacy[legacyHistoryBucketCount];
-      if (historyStore.getBytes("histv2", legacy, sizeof legacy) == sizeof legacy) {
-        for (unsigned i = 0; i < legacyHistoryBucketCount; ++i) {
-          if (legacy[i].id && legacy[i].count)
-            history[legacy[i].id % historyBucketCount] = legacy[i];
-        }
-        historyDirty = true;
-        ++historyRevision;
-      }
-    }
-  }
-  historyStore.end();
-  historyLastPersist = millis();
-  historyNextAttempt = historyLastPersist + historyPersistIntervalMs;
-  historyWriterAvailable = historyStartWriter();
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-  if (!historyWriterAvailable) historyPersistState = HistoryPersistState::UNAVAILABLE;
-#endif
-}
-
-void historyMark(time_t epoch) {
-  if (epoch < 1700000000) return;
-  uint32_t id = uint32_t(epoch / 600);
-  HistoryBucket &bucket = history[id % historyBucketCount];
-  if (bucket.id != id) bucket = {id, 0};
-  if (bucket.count < UINT16_MAX) ++bucket.count;
-  lastMotionEpoch = epoch;
-  historyDirty = true;
-  ++historyRevision;
-  historyChanged = true;
-}
-
-uint16_t historyCountAt(uint32_t id);
-
-uint32_t historyToday(time_t epoch) {
-  if (epoch < 1700000000) return 0;
-  int64_t localEpoch = int64_t(epoch) + CSI_UTC_OFFSET_SECONDS;
-  uint32_t first = uint32_t((localEpoch / 86400) * 86400 - CSI_UTC_OFFSET_SECONDS);
-  uint32_t start = first / 600, end = uint32_t(epoch / 600), total = 0;
-  for (uint32_t id = start; id <= end; ++id) total += historyCountAt(id);
-  return total;
-}
-
-uint32_t busiestHourWeek(time_t epoch, uint8_t &hour) {
-  hour = 0;
-  if (epoch < 1700000000) return 0;
-  uint32_t newest = uint32_t(epoch / 600);
-  uint32_t hourly[24]{};
-  for (unsigned i = 0; i < previousHistoryBucketCount; ++i) {
-    uint32_t id = newest - i;
-    int64_t localSeconds = int64_t(id) * 600 + CSI_UTC_OFFSET_SECONDS;
-    uint32_t localHour = uint32_t(localSeconds / 3600 % 24);
-    hourly[localHour] += historyCountAt(id);
-  }
-  uint32_t peak = 0;
-  for (uint8_t h = 0; h < 24; ++h) {
-    if (hourly[h] >= peak && hourly[h]) { peak = hourly[h]; hour = h; }
-  }
-  return peak;
-}
-
-void historyService(uint32_t now) {
-  if (historyResultQueue) {
-    HistoryPersistResult result;
-    if (xQueueReceive(historyResultQueue, &result, 0) == pdTRUE) {
-      historyWriteInFlight = false;
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-      historyPersistLastDurationMs = (result.durationUs + 999U) / 1000U;
-      historyPersistLastBytes = result.bytesWritten;
-#endif
-      historyNextAttempt = now + historyPersistIntervalMs;
-      if (result.success) {
-        historyLastPersist = now;
-        if (result.revision == historyRevision) {
-          historyDirty = false;
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-          historyPersistState = HistoryPersistState::SAVED;
-#endif
-        } else {
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-          historyPersistState = HistoryPersistState::IDLE;
-#endif
-        }
+      if (!partition) {
+        stats.status = Status::Capacity;
+      } else if (stats.mountError != ESP_OK) {
+        stats.status = Status::MountFailed;
       } else {
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-        ++historyPersistFailureCount;
-        historyPersistState = HistoryPersistState::FAILED;
+        mounted = true;
+        size_t total = 0, used = 0;
+        stats.mountError = esp_littlefs_partition_info(partition, &total, &used);
+        stats.total = total;
+        stats.used = used;
+        if (stats.total < minCapacity)
+          stats.status = Status::Capacity;
+        else if (mkdir(HISTORY_ROOT, 0700) && errno != EEXIST)
+          stats.status = Status::Failed;
+        else
+          stats.status = Status::Ready;
+      }
+      publish(stats);
+    }
+    const uint32_t now = clockMinute.load();
+    if (resetRequested.exchange(false)) {
+      stats.status = Status::Resetting;
+      publish(stats);
+      retry = false;
+      retryAt = 0;
+      xQueueReset(writes);
+      index.start(stats, now);
+#ifdef CYD
+      cancelTransfer();
+      plot.reader.clear();
+      activeView = 0;
+      plotted = 0;
+      portENTER_CRITICAL(&lock);
+      screenPlot = {};
+      ++plotRevision;
+      portEXIT_CRITICAL(&lock);
 #endif
+      if (mounted && stats.total >= minCapacity && removeDays(0, true)) {
+        stats = {};
+        stats.status = Status::Ready;
+        size_t total = 0, used = 0;
+        esp_littlefs_partition_info(partition, &total, &used);
+        stats.total = total;
+        stats.used = used;
+        index.start(stats, now);
+        pendingEnd = now;
+        lastDay = 0;
+      } else {
+        stats.status = Status::Failed;
+        ++stats.failures;
+      }
+      publish(stats);
+    }
+    if (!mounted || stats.status == Status::Capacity) {
+      if (xQueueReceive(writes, &item, 0) == pdTRUE)
+        ++droppedWrites;
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    if (now && !pendingEnd) {
+      index.start(stats, now);
+      pendingEnd = now;
+      publish(stats);
+    }
+    if (!retry)
+      retry = xQueueReceive(writes, &item, 0) == pdTRUE;
+    if (retry && (!retryAt || int32_t(millis() - retryAt) >= 0)) {
+      retryAt = 0;
+      const int64_t started = esp_timer_get_time();
+      const uint32_t day = item.minute / dayMinutes;
+      if (day != lastDay && item.minute + 1 == now && allowExpiry.load() &&
+          !(item.bytes[16] & Clock)) {
+        if (!removeDays(firstMinute(now, retention)))
+          ++stats.failures;
+        else
+          lastDay = day;
+      }
+      const Result result = append(item);
+      stats.writeUs = esp_timer_get_time() - started;
+      if (stats.writeUs > stats.maxWriteUs)
+        stats.maxWriteUs = stats.writeUs;
+      size_t used = 0;
+      size_t total = 0;
+      if (esp_littlefs_partition_info(partition, &total, &used) == ESP_OK)
+        stats.used = used;
+      if (result == Result::Written) {
+        stats.lastWrite = time(nullptr);
+        stats.status = Status::Ready;
+        index.written(stats, item);
+        pendingEnd = item.minute + 1;
+        retry = false;
+      } else {
+        ++stats.failures;
+        stats.status = Status::Failed;
+        retry = result == Result::Error;
+        if (retry)
+          retryAt = millis() + 30000;
+        else {
+          // A corrected clock can revisit an already committed slot.
+          // Keep the original record and refresh the visible window.
+          if (pendingEnd != now) {
+            index.start(stats, now);
+            pendingEnd = now;
+          }
+        }
+      }
+      publish(stats);
+    }
+    bool busy = false;
+#ifdef CYD
+    busy = transferStep();
+    const uint8_t view = requestedView.load();
+    if (activeView && activeView != view) {
+      plot.reader.clear();
+      activeView = 0;
+    }
+    if (view && now && !activeView && (view != screenPlot.view || plotted != now)) {
+      activeView = view;
+      plot.start(now, view - 1, Events);
+    }
+    if (activeView) {
+      busy = true;
+      if (plot.step()) {
+        Plot result;
+        result.view = activeView;
+        result.end = plot.end;
+        for (unsigned i = 0; i < bins[plot.view]; ++i) {
+          float x = plot.values[i];
+          result.values[i] = !isfinite(x) ? noData : x >= noData ? noData - 1 : uint16_t(x);
+        }
+        portENTER_CRITICAL(&lock);
+        screenPlot = result;
+        ++plotRevision;
+        portEXIT_CRITICAL(&lock);
+        plotted = plot.end;
+        activeView = 0;
       }
     }
-  }
-
-  if (!historyDirty || historyWriteInFlight || !historyWriterAvailable ||
-      int32_t(now - historyNextAttempt) < 0) return;
-
-  makeCompactHistory(historyPendingSnapshot);
-  historyPendingRevision = historyRevision;
-  historyPendingLastMotion = uint64_t(lastMotionEpoch);
-  uint8_t request = 1;
-  if (xQueueSend(historyWriteQueue, &request, 0) == pdTRUE) {
-    historyWriteInFlight = true;
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-    historyPersistState = HistoryPersistState::PENDING;
 #endif
-    historyNextAttempt = now + historyPersistIntervalMs;
+    if (pendingEnd && stats.indexing) {
+      index.step(stats);
+      publish(stats);
+      busy = true;
+    }
+    vTaskDelay(busy ? 1 : pdMS_TO_TICKS(50));
+  }
+}
+
+inline void begin() {
+  esp_sntp_set_time_sync_notification_cb([](timeval *) { ++syncCount; });
+  recorder.mark(Restart);
+  writes = xQueueCreate(8, sizeof(Completed));
+  if (!writes || xTaskCreate(storageTask, "history", 8192, nullptr, 1, nullptr) != pdPASS) {
+    if (writes)
+      vQueueDelete(writes);
+    writes = nullptr;
+    published.status = Status::Failed;
+  }
+}
+
+inline void service(bool ready, bool calibrating, bool connected, uint32_t intervalMs) {
+  const int64_t now = esp_timer_get_time();
+  static int64_t lastCheck = 0;
+  static uint32_t lastSync = 0;
+  const uint32_t sync = syncCount.load();
+  if (!sync) {
+    lostSamples = false;
+    pendingCount = 0;
+    return;
+  }
+  if (sync != lastSync || now - lastCheck >= 1000000 || !recorder.activeMinute()) {
+    timeval tv{};
+    gettimeofday(&tv, nullptr);
+    const int64_t utc = int64_t(tv.tv_sec) * 1000000 + tv.tv_usec;
+    if (recorder.sync(now, utc)) {
+      allowExpiry = false;
+      lastLiveMotion = 0;
+      pendingCount = 0;
+    } else if (sync != lastSync) {
+      allowExpiry = true;
+    }
+    lastSync = sync;
+    lastCheck = now;
+  }
+  if (calibrating)
+    recorder.mark(Calibration);
+  if (!connected)
+    recorder.mark(Offline);
+  if (!ready || calibrating || !connected || lostSamples) {
+    recorder.invalidate(lostSamples ? Dropped : Missing);
   } else {
-#if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
-    ++historyPersistFailureCount;
-    historyPersistState = HistoryPersistState::FAILED;
-#endif
-    historyNextAttempt = now + historyPersistIntervalMs;
+    for (unsigned i = 0; i < pendingCount; ++i) {
+      const Sample &s = pending[i];
+      if (s.timestamp > now || now - s.timestamp > int64_t(intervalMs) * 2000) {
+        recorder.invalidate(Missing);
+        continue;
+      }
+      if (recorder.sample(s, intervalMs * 1000))
+        lastLiveMotion = recorder.wallTime(s.timestamp) / 1000000;
+    }
   }
+  lostSamples = false;
+  pendingCount = 0;
+  // Admission may lag packet arrival. Leave room for the next batch
+  // before advancing the clock past a packet still in the CSI queue.
+  if (!ready || !connected || calibrating)
+    recorder.advance(now);
+  else
+    recorder.advance(now - int64_t(intervalMs) * 2000);
+  if (clockMinute.load() != recorder.activeMinute())
+    clockMinute = recorder.activeMinute();
 }
+} // namespace history
 
-uint16_t historyCountAt(uint32_t id) {
-  const HistoryBucket &bucket = history[id % historyBucketCount];
-  return bucket.id == id ? bucket.count : 0;
+namespace espectre {
+void history_evaluation(int64_t timestamp, bool motion, float score, int8_t rssi,
+                        const float *values, unsigned count) {
+  if (history::pendingCount == 16) {
+    history::lostSamples = true;
+    ++history::droppedSamples;
+    return;
+  }
+  auto &sample = history::pending[history::pendingCount++];
+  sample.timestamp = timestamp;
+  sample.motion = motion;
+  sample.score = score;
+  sample.rssi = rssi;
+  sample.count = count;
+  if (count && count <= 8)
+    memcpy(sample.inputs, values, count * sizeof(float));
 }
+} // namespace espectre
 
-uint32_t historyTotal(time_t epoch, unsigned hours) {
-  if (epoch < 1700000000) return 0;
-  uint32_t newest = uint32_t(epoch / 600);
-  unsigned buckets = hours * 6;
-  uint32_t total = 0;
-  for (unsigned i = 0; i < buckets; ++i)
-    total += historyCountAt(newest - i);
-  return total;
+#ifdef CYD
+static bool historyChanged = false;
+inline time_t lastMotionEpoch() {
+  return history::lastLiveMotion ? history::lastLiveMotion : history::statistics().lastMotion;
 }
-
-uint16_t historyMaximum(time_t epoch, unsigned hours) {
-  if (epoch < 1700000000) return 1;
-  uint32_t newest = uint32_t(epoch / 600);
-  unsigned buckets = hours * 6;
-  uint16_t maximum = 0;
-  for (unsigned i = 0; i < buckets; ++i)
-    maximum = max(maximum, historyCountAt(newest - i));
-  return maximum ? maximum : 1;
+inline uint32_t busiestHourWeek(time_t, uint8_t &hour) {
+  auto s = history::statistics();
+  hour = s.peakHour;
+  return s.peak;
 }
+#endif

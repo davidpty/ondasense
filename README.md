@@ -76,7 +76,7 @@ This opens up possibilities beyond conventional motion detection.
 - Built-in web dashboard.
 - Smartphone push notifications.
 - Live movement visualization.
-- Up to seven days of activity history.
+- Up to 31 days of activity history with CSV export.
 - Adjustable detection sensitivity.
 - Configurable motion confirmation.
 - Lightweight and High Accuracy detection modes.
@@ -171,19 +171,28 @@ The dashboard provides:
 
 ### Activity History
 
-Five different graph views are available.
+Choose a range above the graph or tap the graph to cycle through views.
 
-| View | Description |
-|------|-------------|
-| NOW | Real-time motion measurements |
-| 1H | Activity during the last hour |
-| 6H | Activity during the last six hours |
-| 24H | Activity during the last 24 hours |
-| 7D | Activity during the last seven days |
+| View | Time per bar |
+|------|--------------|
+| NOW | Live motion score |
+| 1H | 1 minute |
+| 6H | 5 minutes |
+| 24H | 10 minutes |
+| 7D | 1 hour |
+| 31D | 6 hours |
 
-Historical graphs show how frequently motion events occurred,
-making it possible to identify activity patterns throughout the
-day or week.
+The dashboard starts with motion events. You can also show motion duration,
+peak or average motion probability, and monitoring coverage. A gray mark
+indicates unavailable data. A blue line at zero indicates monitored time
+with no activity. Probability is the detector's confidence in motion.
+
+Open **History storage** to export a CSV. Leave both dates blank for
+all retained history or select an inclusive UTC date range. Resetting
+history requires confirmation and preserves device settings.
+
+History starts once the device synchronizes its clock over Wi-Fi.
+The touchscreen shows motion events and the live graph.
 
 ## Smartphone Notifications
 
@@ -248,10 +257,10 @@ Install [PlatformIO](https://platformio.org/).
 
 ### 2. Configure the Device
 
-Copy the example configuration file:
+For a new installation, copy the example configuration file if you do not already have `config.h`.
 
 ```sh
-cp config.example.h config.h
+cp -n config.example.h config.h
 ```
 
 Edit `config.h` and configure the relevant settings:
@@ -268,7 +277,11 @@ Do not commit `config.h` to a public repository.
 
 ### 3. Build and Upload
 
-For the default CYD configuration:
+**Upgrading an existing device?** The flash layout has changed. Follow the
+[backup and installation guide](docs/history.md#upgrading-an-existing-device)
+before uploading. The new history starts empty.
+
+For a new 4 MiB ESP32 CYD or a device already using the factory layout, run
 
 ```sh
 pio run -e cyd
@@ -277,16 +290,18 @@ pio run -e cyd -t upload --upload-port /dev/ttyUSB0
 
 Replace `/dev/ttyUSB0` with the serial port of your device.
 
-For other ESP32 development boards, verify that the PlatformIO
-configuration matches your hardware.
+On a new device, OndaSense initializes blank history storage automatically.
+After Wi-Fi and clock synchronization, the first history entry appears at
+the next completed minute. See the [storage and recovery guide](docs/history.md)
+if the device reports a storage error.
 
 ### 4. Open the Dashboard
 
 Once the device has connected to your Wi-Fi network, open:
 
-**[http://motion.local](http://motion.local)**
+**[http://ondasense.local](http://ondasense.local)** when using the example hostname.
 
-Alternatively, use the IP address assigned to the device.
+Use the hostname in your own configuration or the IP address assigned to the device.
 
 ## Placement and Calibration
 

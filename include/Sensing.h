@@ -36,13 +36,11 @@ public:
     uint8_t defaultHits = 3;
     uint8_t savedHits = settings.getUChar("motionHits", defaultHits);
     sensor.config().motion_on_hits = savedHits >= 1 && savedHits <= 20 ? savedHits : defaultHits;
-    bool defaultHigh = false;
-#ifdef CSI_HIGH_ACCURACY
-    defaultHigh = true;
+#if CSI_HIGH_ACCURACY_MODE
+    sensor.config().detection_algorithm = espectre::DetectionAlgorithm::HIGH_ACCURACY;
+#else
+    sensor.config().detection_algorithm = espectre::DetectionAlgorithm::LIGHTWEIGHT;
 #endif
-    bool high = settings.getUChar("detector", defaultHigh ? 1 : 0) != 0;
-    sensor.config().detection_algorithm = high ? espectre::DetectionAlgorithm::HIGH_ACCURACY
-                                               : espectre::DetectionAlgorithm::LIGHTWEIGHT;
     if (restoreManualThresholdAfterBootCalibration)
       sensor.config().threshold = manualThreshold;
     sensor.onFault([](const char *s) { Serial.printf("# fault %s\n", s); });
@@ -65,6 +63,11 @@ public:
       sensor.loop();
 #endif
   }
+#ifndef BASELINE
+  bool ready() const { return active && sensor.ready(); }
+  bool calibrating() { return active && sensor.runtime().snapshot().calibrating; }
+  uint32_t intervalMs() { return sensor.runtime().effective_config().evaluation_interval_ms; }
+#endif
   Reading read() {
     Reading s;
 #ifndef BASELINE
@@ -154,13 +157,5 @@ public:
     }
 #endif
     return false;
-  }
-  bool saveDetectorMode(bool high) {
-#ifndef BASELINE
-    return settings.putUChar("detector", high ? 1 : 0) == 1;
-#else
-    (void)high;
-    return false;
-#endif
   }
 };

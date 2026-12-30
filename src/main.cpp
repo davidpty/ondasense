@@ -7,6 +7,9 @@
 #if __has_include("../config.h")
 #include "../config.h"
 #endif
+#ifndef CSI_HIGH_ACCURACY_MODE
+#define CSI_HIGH_ACCURACY_MODE 1
+#endif
 #ifndef CSI_DISPLAY_ENABLED
 #ifdef CYD
 #define CSI_DISPLAY_ENABLED 1
@@ -29,8 +32,10 @@
 
 #include "Recorder.h"
 #include "Sensing.h"
-#ifdef CYD
+#ifndef BASELINE
 #include "HistoryStore.h"
+#endif
+#ifdef CYD
 #include "LiveTrace.h"
 #include "Notifications.h"
 #endif
@@ -83,6 +88,9 @@ void command(char c) {
     ok = logbook.toggle();
   else
     ok = engine.control(c);
+#ifndef BASELINE
+  if (ok && strchr("ac+-<>", c)) history::recorder.mark(history::Configuration);
+#endif
   reading = engine.read();
   snprintf(message, sizeof message, "%c  %s", c,
            ok ? "Applied" : "Unavailable");
@@ -121,9 +129,11 @@ void setup() {
   WiFi.onEvent(onWiFiEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   Serial.printf("# CSI Lab v1 ESPectre 3.2.3 sdk=%s flash=%lu heap=%lu\n",
                 ESP.getSdkVersion(), ESP.getSketchSize(), ESP.getFreeHeap());
+#ifndef BASELINE
+  history::begin();
+#endif
 #ifdef CYD
   liveTraceBegin();
-  historyBegin();
   setupMotionWeb();
 #if CSI_DISPLAY_ENABLED
   screenBegin();
@@ -179,9 +189,16 @@ void loop() {
   now = millis();
   if (wifiDisconnectCount != seenWifiDisconnects) {
     seenWifiDisconnects = wifiDisconnectCount;
+#ifndef BASELINE
+    history::recorder.mark(history::Offline);
+    history::recorder.invalidate();
+#endif
     Serial.printf("# wifi disconnected reason=%u\n", wifiDisconnectReason);
   }
   bool wifiConnected = WiFi.isConnected();
+#ifndef BASELINE
+  history::service(engine.ready(), engine.calibrating(), wifiConnected, engine.intervalMs());
+#endif
   if (!wifiStateKnown || wifiConnected != wifiWasConnected) {
     wifiStateKnown = true;
     wifiWasConnected = wifiConnected;
@@ -229,13 +246,6 @@ void loop() {
     if (wasCalibrating && !reading.calibrating)
       engine.startupCalibrationFinished();
     wasCalibrating = reading.calibrating;
-    static bool wasMotion = false;
-    if (reading.motion && !wasMotion) {
-#ifdef CYD
-      historyMark(time(nullptr));
-#endif
-    }
-    wasMotion = reading.motion;
     report();
 #ifdef CYD
     liveTraceSample(now, reading);
@@ -249,7 +259,6 @@ void loop() {
   screenLoop(now);
 #endif
   serviceMotionWeb(now);
-  historyService(now);
 #endif
   delay(1);
 }

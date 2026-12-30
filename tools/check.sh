@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+g++ -std=c++17 -Wall -Wextra -Werror -Iinclude -DHISTORY_ROOT=\"$work/history\" \
+    tools/history.cpp -o "$work/history-test"
+"$work/history-test"
 for source in tools/shape.cpp tools/replay.cpp; do
     g++ -std=c++17 -Wall -Wextra -Werror -Iinclude "$source" -o "$work/$(basename "$source" .cpp)"
 done
