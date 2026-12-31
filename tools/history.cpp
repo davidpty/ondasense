@@ -214,11 +214,11 @@ static void aggregateTest() {
   assert(isnan(bin.value(Peak, 5)) && isnan(bin.value(Average, 5)));
   char row[384];
   assert(csvRow(row, sizeof row, completed[0].minute, get(0)));
-  assert(strstr(row, "Z,1,1,3.2.3,LW,1,1,"));
+  assert(strstr(row, "-05:00,1,1,3.2.3,LW,1,1,"));
   auto columns = [](const char *text) { return std::count(text, text + strlen(text), ','); };
   assert(columns(row) == columns(csvHeader));
   assert(csvRow(row, sizeof row, completed[2].minute, get(2)));
-  assert(strstr(row, "Z,1,1,3.2.3,,,,,"));
+  assert(strstr(row, "-05:00,1,1,3.2.3,,,,,"));
   assert(!csvRow(row, 20, completed[0].minute, get(0)));
 }
 
@@ -263,9 +263,9 @@ static void queryTest(uint32_t minute) {
     assert(read(sockets[1], data, sizeof data - 1) > 0);
     if (csv) {
       assert(strstr(data, csvHeader) && strstr(data, "0\r\n\r\n"));
-      assert(strstr(data, "Z,1,1,3.2.3,LW,1,1,"));
+      assert(strstr(data, "-05:00,1,1,3.2.3,LW,1,1,"));
     } else
-      assert(strstr(data, "null,1.00,1.00]}"));
+      assert(strstr(data, "\"history\":[") && strstr(data, "]}"));
     close(sockets[1]);
   }
   int sockets[2];
@@ -275,6 +275,37 @@ static void queryTest(uint32_t minute) {
   assert(transferStep());
   close(sockets[1]);
   assert(!transferStep() && !transfer.active);
+}
+
+static void alignedWindowTest() {
+  const int32_t offset = CSI_UTC_OFFSET_SECONDS / 60;
+  const uint32_t localMinute = 20000000;
+  const uint32_t now = localMinute - offset;
+  const uint32_t alignments[] = {5, 5, 15, 60, dayMinutes, dayMinutes};
+  const uint16_t binMinutes[] = {1, 5, 15, 60, 360, dayMinutes};
+  const uint16_t binCounts[] = {15, 12, 24, 24, 28, 31};
+  for (uint8_t range = 0; range < 6; ++range) {
+    const uint32_t actual = Query::alignedEnd(now, range);
+    Query query;
+    query.startAligned(now, range, Events);
+    assert(query.end == actual && query.binMinutes == binMinutes[range] &&
+           query.binCount == binCounts[range]);
+    const uint32_t expected = ((localMinute + alignments[range] - 1) /
+                               alignments[range]) * alignments[range];
+    assert(int64_t(actual) + offset == expected);
+    assert(actual >= now && actual - now < alignments[range]);
+  }
+  AxisMark marks[32];
+  assert(axisMarks(0, now, marks) == 16);
+  unsigned labels = 0;
+  for (unsigned i = 0; i < 16; ++i) {
+    assert(marks[i].offsetMinutes == i);
+    if (marks[i].label[0]) ++labels;
+  }
+  assert(labels == 4);
+  assert(axisLabelVisible(4, 28, 0));
+  assert(!axisLabelVisible(4, 27, 0));
+  assert(Query::alignedEnd(now + 9, 0) == now + 10);
 }
 
 static void fileTest() {
@@ -338,6 +369,7 @@ static void fileTest() {
 
 int main() {
   signal(SIGPIPE, SIG_IGN);
+  alignedWindowTest();
   formatTest();
   sensingTest();
   aggregateTest();

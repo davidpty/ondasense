@@ -1,7 +1,7 @@
 #pragma once
 constexpr unsigned graphWidth = 280;
-constexpr unsigned graphHeight = 150;
-constexpr unsigned graphTop = 62;
+constexpr unsigned graphHeight = 136;
+constexpr unsigned graphTop = 76;
 constexpr unsigned graphValueMax = graphHeight - 6;
 constexpr size_t graphPixelCount = graphWidth * graphHeight;
 constexpr size_t graphMaskBytes = (graphPixelCount + 3u) / 4u;
@@ -10,7 +10,7 @@ constexpr uint8_t graphGridColor = 0x49;
 uint8_t nextGraphMask[graphMaskBytes]{};
 uint8_t displayedGraphMask[graphMaskBytes]{};
 uint8_t historyGraphValues[graphWidth]{};
-uint8_t displayView = 0; // NOW, 1H, 6H, 24H, 7D, 31D
+uint8_t displayView = 0; // LIVE, 15M, 1H, 6H, 24H, 7D, 31D
 float graphPeak = 1.f;
 uint32_t historyGraphPeak = 1;
 
@@ -50,14 +50,8 @@ void prepareGraphData() {
 
   historyGraphEndEpoch = 0;
   historyGraphSlots = 0;
-  if (displayView == 0) {
-    for (unsigned i = 0; i < liveTraceSamples; ++i) {
-      const uint8_t value = trace[i];
-      const float score = value ? float(value - 1) / 104.f : 0.f;
-      if (score > graphPeak) graphPeak = score;
-    }
+  if (displayView == 0)
     return;
-  }
 
   history::Plot plot;
   history::requestPlot(displayView, plot);
@@ -70,7 +64,7 @@ void prepareGraphData() {
     return;
   }
   historyGraphEndEpoch = plot.end*60;
-  historyGraphSlots = history::bins[displayView-1];
+  historyGraphSlots = plot.binCount;
   historyGraphTimeValid = true;
   for (unsigned i = 0; i < historyGraphSlots; ++i)
     if (plot.values[i] != history::noData)
@@ -89,8 +83,9 @@ bool chart() {
   prepareGraphData();
   if (graphFrameValid || !graphFullRedrawRow) {
     memset(nextGraphMask, 0, graphMaskBytes);
-    const unsigned ticks = displayView == 0 ? 4 : displayView == 1 ? 6 :
-                           displayView == 2 ? 6 : displayView == 3 ? 24 : displayView == 4 ? 7 : 5;
+    const unsigned ticks = displayView ?
+        history::viewProfiles[displayView - 1].durationMinutes /
+            history::viewProfiles[displayView - 1].tickMinutes : 4;
     for (unsigned tick = 0; tick <= ticks; ++tick) {
       const unsigned x = tick * (graphWidth - 1) / ticks;
       for (unsigned y = 0; y < graphHeight; ++y)
@@ -115,8 +110,7 @@ bool chart() {
         }
       }
       if (reading.threshold >= 0.f && reading.threshold <= 1.f) {
-        const unsigned thresholdValue = max(1, int(reading.threshold / graphPeak *
-                                                    graphValueMax));
+        const unsigned thresholdValue = max(1, int(reading.threshold * graphValueMax));
         const unsigned row = graphHeight - min(thresholdValue, graphHeight - 1);
         for (unsigned x = 0; x < graphWidth; ++x)
           if ((x % 10) < 6) setGraphColor(row * graphWidth + x, thresholdLine);
@@ -215,9 +209,14 @@ void drawAxes() {
   prepareGraphData();
   display.setTextSize(1);
   display.setTextColor(axisInk, 0x0000);
+  const char *timeframe = displayView ? history::viewProfiles[displayView - 1].name : "Live";
+  display.fillRect(0, 62, 320, graphTop - 62, 0x0000);
+  display.setCursor((320 - display.textWidth(timeframe)) / 2, 64);
+  display.print(timeframe);
   const int axisY = graphTop + graphHeight;
   display.drawFastHLine(30, axisY, graphWidth, axisInk);
   display.drawFastVLine(30, graphTop, graphHeight + 1, axisInk);
+  display.fillRect(30, axisY + 4, graphWidth, 10, 0x0000);
   char topLabel[12];
   if (displayView == 0) snprintf(topLabel, sizeof topLabel, "%.2f", double(graphPeak));
   else snprintf(topLabel, sizeof topLabel, "%lu", (unsigned long)historyGraphPeak);
@@ -230,60 +229,32 @@ void drawAxes() {
   display.print("0");
   display.drawFastHLine(26, axisY, 4, axisInk);
 
-  const unsigned ticks = displayView == 0 ? 4 : displayView == 1 ? 6 :
-                         displayView == 2 ? 6 : displayView == 3 ? 24 : displayView == 4 ? 7 : 5;
-  const uint32_t duration[] = {0, 3600, 21600, 86400, 604800, 2678400};
-  const uint32_t step = displayView == 1 ? 600 : displayView == 2 ? 3600 :
-                        displayView == 3 ? 3600 : displayView == 4 ? 86400 : 2678400/5;
-  const time_t windowEnd = historyGraphEndEpoch;
-  display.fillRect(0, axisY + 4, 320, 24, 0x0000);
-  if (displayView) {
-    const auto status = history::statistics().status;
-    const char *problem = status == history::Status::MountFailed ? "LittleFS mount failed" :
-                          status == history::Status::Capacity ? "Check history partition" :
-                          status == history::Status::Failed ? "History storage error" :
-                          !history::clockMinute.load() ? "Waiting for clock sync" : nullptr;
-    if (problem) {
-      display.setTextColor(0xfe26, 0x0000);
-      display.setCursor((320-display.textWidth(problem))/2, axisY+16);
-      display.print(problem);
-      display.setTextColor(axisInk, 0x0000);
+  if (!displayView) {
+    const char *labels[] = {"60s", "45s", "30s", "15s", "now"};
+    for (unsigned i = 0; i <= 4; ++i) {
+      const int xPos = 30 + i * (graphWidth - 1) / 4;
+      display.drawFastVLine(xPos, axisY - 2, 5, axisInk);
+      const int width = display.textWidth(labels[i]);
+      const int x = constrain(xPos - width / 2, 30, 310 - width);
+      display.fillRect(x, axisY + 4, width, 9, 0x0000);
+      display.setCursor(x, axisY + 5);
+      display.print(labels[i]);
     }
+    return;
   }
-  for (unsigned i = 0; i <= ticks; ++i) {
-    const int xPos = 30 + i * (graphWidth - 1) / ticks;
+  const auto &profile = history::viewProfiles[displayView - 1];
+  history::AxisMark marks[32];
+  const unsigned count = history::axisMarks(displayView - 1, historyGraphEndEpoch / 60, marks);
+  for (unsigned i = 0; i < count; ++i) {
+    const int xPos = 30 + uint32_t(marks[i].offsetMinutes) * (graphWidth - 1) /
+                             profile.durationMinutes;
     display.drawFastVLine(xPos, axisY - 2, 5, axisInk);
-    char label[12];
-    if (displayView == 0) {
-      const char *labels[] = {"30s", "22s", "15s", "7s", "now"};
-      strlcpy(label, labels[i], sizeof label);
-    } else if (!historyGraphTimeValid) {
-      strlcpy(label, "--", sizeof label);
-    } else {
-      const time_t stamp = windowEnd - duration[displayView] + i * step;
-      int64_t localStamp = int64_t(stamp) + CSI_UTC_OFFSET_SECONDS;
-      const time_t localEpoch = time_t(localStamp);
-      struct tm local{};
-      gmtime_r(&localEpoch, &local);
-      if (displayView == 5)
-        strftime(label, sizeof label, "%m/%d", &local);
-      else if (displayView == 4)
-        strftime(label, sizeof label, "%a", &local);
-      else if (displayView == 3 && (i == 0 || i == ticks))
-        strftime(label, sizeof label, "%m/%d", &local);
-      else if (displayView == 1 || displayView == 2 || displayView == 3)
-        strftime(label, sizeof label, "%H:%M", &local);
-      else
-        strftime(label, sizeof label, "%H:00", &local);
-    }
-    if (displayView == 3 && i % 6 != 0 && i != ticks) continue;
-    if (displayView == 4 && i == ticks) continue;
-    const int textWidth = display.textWidth(label);
-    const int labelX = displayView == 4
-        ? 30 + (2 * i + 1) * (graphWidth - 1) / (2 * ticks) : xPos;
-    const int x = constrain(labelX - textWidth / 2, 30, 310 - textWidth);
+    if (!marks[i].label[0]) continue;
+    const int textWidth = display.textWidth(marks[i].label);
+    const int x = i == 0 ? xPos : i + 1 == count ? xPos - textWidth
+                                                   : xPos - textWidth / 2;
     display.fillRect(x, axisY + 4, textWidth, 9, 0x0000);
     display.setCursor(x, axisY + 5);
-    display.print(label);
+    display.print(marks[i].label);
   }
 }

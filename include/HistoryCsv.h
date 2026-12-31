@@ -5,19 +5,27 @@
 
 namespace history {
 constexpr char csvHeader[] =
-    "utc,format,quantization,espectre,mode,events,motion_seconds,peak_probability,"
+    "local_time,format,quantization,espectre,mode,events,motion_seconds,peak_probability,"
     "average_probability,turb_iqr_over_mean_aggr,turb_autocorr,turb_zcr,"
     "l1_delta_lag_ratio,chan_shape_spread_subband,chan_shape_coherent_innovation_energy,"
     "chan_shape_excess_path,chan_shape_subband_kendall_lag_excess,average_rssi_dbm,"
     "rssi_stddev_db,idle_probability,coverage_pct,flags,quality,crc16\r\n";
 
 inline size_t csvRow(char *buffer, size_t size, uint32_t minute, const HistoryRecord &r) {
-  const time_t stamp = time_t(int64_t(minute) * 60);
+  const int32_t offset = CSI_UTC_OFFSET_SECONDS;
+  const time_t stamp = time_t(int64_t(minute) * 60 + offset);
   tm date{};
   gmtime_r(&stamp, &date);
-  size_t n = strftime(buffer, size, "%Y-%m-%dT%H:%M:00Z", &date);
+  size_t n = strftime(buffer, size, "%Y-%m-%dT%H:%M:00", &date);
   if (!n)
     return 0;
+  const int absoluteOffset = offset < 0 ? -offset : offset;
+  const int writtenOffset = snprintf(buffer + n, size - n, "%c%02d:%02d",
+                                     offset < 0 ? '-' : '+', absoluteOffset / 3600,
+                                     (absoluteOffset / 60) % 60);
+  if (writtenOffset < 0 || size_t(writtenOffset) >= size - n)
+    return 0;
+  n += writtenOffset;
   const char *mode = !r.coverage ? "" : r.quality & Mixed ? "mixed" : r.flags & High ? "HA" : "LW";
   int written =
       snprintf(buffer + n, size - n, ",%u,%u,3.2.3,%s,", formatVersion, quantizationVersion, mode);

@@ -1,6 +1,6 @@
 #pragma once
 
-constexpr unsigned liveTraceSamples = 300;
+constexpr unsigned liveTraceSamples = 600;
 constexpr unsigned liveTraceValueMax = 144;
 uint8_t trace[liveTraceSamples]{};
 unsigned pos = 0;

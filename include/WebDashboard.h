@@ -177,7 +177,7 @@ void historyRequest(WiFiClient &client, const char *request) {
   unsigned view, metric;
   int consumed = 0;
   if (sscanf(request, "GET /api/history?v=%u&m=%u %n", &view, &metric, &consumed) == 2 &&
-      consumed && view < 5 && metric <= history::Coverage) {
+      consumed && view < 6 && metric <= history::Coverage) {
     if (history::startTransfer(client, view, history::Metric(metric), 0, 0, false)) return;
   } else if (HISTORY_EXPORT_ENABLED && !strncmp(request, "GET /api/history.csv", 20)) {
     uint32_t from = 0, to = UINT32_MAX;
@@ -187,11 +187,12 @@ void historyRequest(WiFiClient &client, const char *request) {
       if (sscanf(request+20, "?from=%8[0-9]&to=%8[0-9] %n", start, finish, &consumed) != 2 ||
           !consumed || !history::parseDate(start, first) || !history::parseDate(finish, last) ||
           first > last) {
-        client.print("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid UTC dates");
+        client.print("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid local dates");
         return;
       }
-      from = first*history::dayMinutes;
-      to = (last+1)*history::dayMinutes;
+      const int64_t offsetMinutes = CSI_UTC_OFFSET_SECONDS / 60;
+      from = uint32_t(int64_t(first) * history::dayMinutes - offsetMinutes);
+      to = uint32_t(int64_t(last + 1) * history::dayMinutes - offsetMinutes);
     } else if (request[20] != ' ') return;
     if (history::startTransfer(client, 0, history::Events, from, to, true)) return;
   } else {

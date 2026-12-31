@@ -1,5 +1,6 @@
 #pragma once
 #include "HistoryFiles.h"
+#include <time.h>
 
 #ifndef HISTORY_RETENTION_DAYS
 #define HISTORY_RETENTION_DAYS 31
@@ -24,14 +25,66 @@ struct Statistics {
   int32_t mountError = 0, formatError = 0;
   bool formatAttempted = false;
 };
+struct ViewProfile {
+  uint16_t durationMinutes, alignMinutes, binMinutes, binCount, tickMinutes;
+  const char *name;
+};
+constexpr ViewProfile viewProfiles[] = {
+    {15, 5, 1, 15, 1, "15 min"}, {60, 5, 5, 12, 5, "1 hour"},
+    {360, 15, 15, 24, 15, "6 hours"}, {1440, 60, 60, 24, 60, "24 hours"},
+    {7 * dayMinutes, dayMinutes, 360, 28, 360, "7 days"},
+    {31 * dayMinutes, dayMinutes, dayMinutes, 31, dayMinutes, "31 days"}};
+struct AxisMark {
+  uint16_t offsetMinutes;
+  char label[8];
+};
+inline bool axisLabelVisible(uint8_t range, unsigned index, int localMinute) {
+  switch (range) {
+  case 0: return localMinute % 5 == 0;
+  case 1: return localMinute % 15 == 0;
+  case 2: return localMinute == 0;
+  case 3: return index % 6 == 0;
+  case 4: return index % 4 == 0;
+  default: return index % 7 == 0 && index < 31;
+  }
+}
+inline void axisLabel(uint8_t range, uint32_t minute, char *out, size_t size) {
+  const time_t localStamp = time_t(int64_t(minute) * 60 + CSI_UTC_OFFSET_SECONDS);
+  struct tm local{};
+  gmtime_r(&localStamp, &local);
+  const char *format = range < 2 ? "%H:%M" : range < 4 ? "%H:00" :
+                       range == 4 ? "%a" : "%m/%d";
+  strftime(out, size, format, &local);
+}
+inline unsigned axisMarks(uint8_t range, uint32_t endMinute, AxisMark *marks) {
+  const auto &profile = viewProfiles[range];
+  const unsigned ticks = profile.durationMinutes / profile.tickMinutes;
+  const uint32_t start = endMinute - profile.durationMinutes;
+  for (unsigned i = 0; i <= ticks; ++i) {
+    marks[i] = {};
+    marks[i].offsetMinutes = i * profile.tickMinutes;
+    const uint32_t timestamp = start + marks[i].offsetMinutes;
+    const int localMinute = int((int64_t(timestamp) + CSI_UTC_OFFSET_SECONDS / 60) % 60);
+    if (axisLabelVisible(range, i, localMinute))
+      axisLabel(range, timestamp, marks[i].label, sizeof marks[i].label);
+  }
+  return ticks + 1;
+}
 struct Query {
   Reader reader;
   uint32_t cursor = 0, end = 0;
   unsigned bin = 0;
+  uint16_t binMinutes = 0, binCount = 0;
   uint8_t view = 0;
   Metric metric = Events;
   Aggregate aggregate;
   float values[maxBins]{};
+  static uint32_t alignedEnd(uint32_t now, uint8_t range) {
+    const uint32_t alignment = viewProfiles[range].alignMinutes;
+    const int32_t offsetMinutes = CSI_UTC_OFFSET_SECONDS / 60;
+    const int64_t localNow = int64_t(now) + offsetMinutes;
+    return uint32_t(((localNow + alignment - 1) / alignment) * alignment - offsetMinutes);
+  }
   void start(uint32_t finish, uint8_t range, Metric choice) {
     reader.clear();
     end = finish;
@@ -39,7 +92,16 @@ struct Query {
     metric = choice;
     bin = 0;
     aggregate = {};
-    cursor = end - uint32_t(widths[view]) * bins[view];
+    binMinutes = widths[view];
+    binCount = bins[view];
+    cursor = end - uint32_t(binMinutes) * binCount;
+  }
+  void startAligned(uint32_t now, uint8_t range, Metric choice) {
+    const auto &profile = viewProfiles[range];
+    start(alignedEnd(now, range), range, choice);
+    binMinutes = profile.binMinutes;
+    binCount = profile.binCount;
+    cursor = end - uint32_t(binMinutes) * binCount;
   }
   bool step() {
     const uint32_t cutoff = firstMinute(end, retention);
@@ -48,8 +110,8 @@ struct Query {
       if (cursor >= cutoff && reader.get(cursor, record) == Slot::Valid)
         aggregate.add(record);
       ++cursor;
-      if ((end - cursor) % widths[view] == 0) {
-        values[bin++] = aggregate.value(metric, widths[view]);
+      if ((end - cursor) % binMinutes == 0) {
+        values[bin++] = aggregate.value(metric, binMinutes);
         aggregate = {};
       }
     }

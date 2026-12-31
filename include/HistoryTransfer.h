@@ -41,8 +41,7 @@ inline bool startTransfer(WiFiClient &client, uint8_t view, Metric metric, uint3
   t.started = t.final = false;
   t.offset = t.length = 0;
   t.lastProgress = millis();
-  if (!csv)
-    t.query.start(now, view, metric);
+  if (!csv) t.query.startAligned(now, view, metric);
   t.active = true;
   return true;
 }
@@ -71,13 +70,32 @@ inline bool transferStep() {
                           "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: "
                           "no-store\r\nConnection: close\r\n\r\n"
                           "{\"end\":%lu,\"step\":%u,\"history\":[",
-                          (unsigned long)q.end * 60, widths[q.view] * 60);
-      for (unsigned i = 0; i < bins[q.view]; ++i) {
+                          (unsigned long)q.end * 60, q.binMinutes * 60);
+      for (unsigned i = 0; i < q.binCount; ++i) {
         const float value = q.values[i];
         const size_t remaining = sizeof t.buffer - t.length;
         int written = snprintf(t.buffer + t.length, remaining,
                                isfinite(value) ? "%s%.2f" : "%snull", i ? "," : "", double(value));
         if (written < 0 || size_t(written) + 2 > remaining) {
+          cancelTransfer();
+          return false;
+        }
+        t.length += written;
+      }
+      size_t remaining = sizeof t.buffer - t.length;
+      int written = snprintf(t.buffer + t.length, remaining, "],\"axis\":[");
+      if (written < 0 || size_t(written) >= remaining) {
+        cancelTransfer();
+        return false;
+      }
+      t.length += written;
+      AxisMark marks[32];
+      const unsigned markCount = axisMarks(q.view, q.end, marks);
+      for (unsigned i = 0; i < markCount; ++i) {
+        remaining = sizeof t.buffer - t.length;
+        written = snprintf(t.buffer + t.length, remaining, "%s[%u,\"%s\"]", i ? "," : "",
+                           marks[i].offsetMinutes, marks[i].label);
+        if (written < 0 || size_t(written) >= remaining) {
           cancelTransfer();
           return false;
         }

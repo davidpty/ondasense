@@ -141,7 +141,8 @@ void screenTouchLoop(uint32_t now) {
       screenPowerPressConsumed = true;
       digitalWrite(21, LOW);
     } else if (gesture == TouchGestureEvent::SHORT_RELEASE) {
-      displayView = (displayView + 1) % 6;
+      const int direction = x < 170 ? -1 : 1;
+      displayView = (displayView + direction + 7) % 7;
       history::requestedView = displayView;
       dirty = true;
     }

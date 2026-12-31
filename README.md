@@ -79,7 +79,7 @@ This opens up possibilities beyond conventional motion detection.
 - Up to 31 days of activity history with CSV export.
 - Adjustable detection sensitivity.
 - Configurable motion confirmation.
-- Lightweight and High Accuracy detection modes.
+- Selectable Lightweight or High Accuracy detection at build time.
 - Configurable notification intervals and daily limits.
 - Local operation without cloud dependency.
 - Support for display-free installations.
@@ -165,22 +165,23 @@ The dashboard provides:
 - Most active hour of the day based on the past week.
 - Historical activity graphs.
 - Adjustable detection sensitivity.
-- Detection mode selection.
-- Calibration controls.
+- Calibration controls when Lightweight mode is configured.
 - Smartphone notification testing.
 
 ### Activity History
 
-Choose a range above the graph or tap the graph to cycle through views.
+Tap the left or right half of the graph to move to an earlier or later view.
+The ranges wrap around at either end.
 
 | View | Time per bar |
 |------|--------------|
-| NOW | Live motion score |
-| 1H | 1 minute |
-| 6H | 5 minutes |
-| 24H | 10 minutes |
-| 7D | 1 hour |
-| 31D | 6 hours |
+| Live | Live motion score |
+| 15 min | 1 minute |
+| 1 hour | 5 minutes |
+| 6 hours | 15 minutes |
+| 24 hours | 1 hour |
+| 7 days | 6 hours |
+| 31 days | 1 day |
 
 The dashboard starts with motion events. You can also show motion duration,
 peak or average motion probability, and monitoring coverage. A gray mark
@@ -188,7 +189,8 @@ indicates unavailable data. A blue line at zero indicates monitored time
 with no activity. Probability is the detector's confidence in motion.
 
 Open **History storage** to export a CSV. Leave both dates blank for
-all retained history or select an inclusive UTC date range. Resetting
+all retained history or enter an inclusive local date range as `DD/MM/YYYY`.
+CSV timestamps use the configured `CSI_UTC_OFFSET_SECONDS` offset. Resetting
 history requires confirmation and preserves device settings.
 
 History starts once the device synchronizes its clock over Wi-Fi.
@@ -270,6 +272,7 @@ Edit `config.h` and configure the relevant settings:
 - Device name.
 - Display support.
 - Screen timeout.
+- Detection mode (`CSI_HIGH_ACCURACY_MODE`).
 - Optional smartphone notifications.
 
 Keep your personal configuration and credentials private.
@@ -328,26 +331,26 @@ High Accuracy mode does not require calibration.
 
 ## Detection Settings
 
-Detection parameters can be adjusted through the web dashboard
-to accommodate different environments.
+Threshold and confirmation settings can be adjusted through the web dashboard.
+The detector is selected at build/configuration time with
+`CSI_HIGH_ACCURACY_MODE`: `1` selects High Accuracy and `0` selects
+Lightweight. Only the selected detector is compiled into the firmware.
 
 | Setting | Description |
 |---------|-------------|
 | Threshold | Determines how large a signal change must be to qualify as movement. |
 | Confirmations | Determines how many readings must agree before movement is reported. |
-| Lightweight | Detection mode using room calibration. |
-| High Accuracy | Alternative detection mode without manual room calibration. |
+| Lightweight | Detection mode that uses room calibration. |
+| High Accuracy | Detection mode that does not require manual room calibration. |
 
 Higher sensitivity can detect smaller movements but may also increase
 false detections.
-
-Changing the detection mode automatically restarts the device.
 
 ## Touchscreen Operation
 
 On supported touchscreen hardware:
 
-- Tap the graph to switch between live and historical views.
+- Tap the left or right half of the graph to move between live and historical views.
 - Press and hold the screen for approximately one second to turn it off.
 - Touch the screen again to wake it.
 

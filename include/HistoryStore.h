@@ -16,6 +16,7 @@ namespace history {
 struct Plot {
   uint32_t end = 0;
   uint8_t view = 0;
+  uint16_t binCount = 0, binMinutes = 0;
   uint16_t values[maxBins]{};
 };
 constexpr uint16_t noData = UINT16_MAX;
@@ -250,7 +251,7 @@ static void storageTask(void *) {
     }
     if (view && now && !activeView && (view != screenPlot.view || plotted != now)) {
       activeView = view;
-      plot.start(now, view - 1, Events);
+      plot.startAligned(now, view - 1, Events);
     }
     if (activeView) {
       busy = true;
@@ -258,7 +259,9 @@ static void storageTask(void *) {
         Plot result;
         result.view = activeView;
         result.end = plot.end;
-        for (unsigned i = 0; i < bins[plot.view]; ++i) {
+        result.binCount = plot.binCount;
+        result.binMinutes = plot.binMinutes;
+        for (unsigned i = 0; i < plot.binCount; ++i) {
           float x = plot.values[i];
           result.values[i] = !isfinite(x) ? noData : x >= noData ? noData - 1 : uint16_t(x);
         }
@@ -266,7 +269,7 @@ static void storageTask(void *) {
         screenPlot = result;
         ++plotRevision;
         portEXIT_CRITICAL(&lock);
-        plotted = plot.end;
+        plotted = now;
         activeView = 0;
       }
     }

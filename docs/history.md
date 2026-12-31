@@ -126,8 +126,8 @@ esptool --chip esp32 --port "$PORT" verify-flash 0 "$BACKUP/flash.bin"
 the range. The worker requires eight blocks per possible daily file plus
 16 blocks of reserve. `HISTORY_EXPORT_ENABLED` defaults to `true`. Both
 defaults work with existing private configurations. The interval is fixed
-at one UTC minute. `CSI_UTC_OFFSET_SECONDS` affects local labels and peak
-hour only. CSV date ranges use UTC.
+at one UTC minute. `CSI_UTC_OFFSET_SECONDS` affects local labels, peak hour,
+CSV timestamps, and CSV date ranges.
 
 The `cyd` and `cyd-ha` environments supply the dashboard and ntfy, including
 with `CSI_DISPLAY_ENABLED=0`. The sensing-only `headless` and `compat`
@@ -282,7 +282,7 @@ divide coverage by elapsed bin length. An entirely missing bin returns
 `null`. A bin spanning detector modes has no comparable probability.
 
 `GET /api/history.csv` streams retained records. Append
-`?from=20261201&to=20261231` for inclusive UTC dates. Each row includes
+`?from=20261201&to=20261231` for inclusive local dates. Each row includes
 UTC time, format, quantization, ESPectre version, detector mode, decoded
 measurements, flags, quality and CRC. CSV probabilities are fractions.
 Pandas can read the result with `pd.read_csv("ondasense.csv", parse_dates=["utc"])`.
