@@ -20,6 +20,11 @@ unsigned headerBytes = 0;
 size_t webRequestLength = 0;
 uint32_t webRequestLastByte = 0;
 bool restartAfterWebReply = false;
+constexpr unsigned rawBatchRecords = 8;
+static uint64_t rawCaptureSentRecords = 0;
+static uint8_t rawCaptureReplyBuffer[
+    rawBatchRecords * (sizeof(espectre::RawCsiHttpFramePrefix) +
+                       sizeof(espectre::RawCsiRecordHeaderV8) + raw_capture::maxPayload)];
 
 void setupMotionWeb() {
   motionWeb = new WiFiServer(80);
@@ -173,6 +178,67 @@ void webReply(WiFiClient &client, const char *type, const String &body) {
   client.write(reinterpret_cast<const uint8_t *>(body.c_str()), body.length());
 }
 
+void rawCaptureBatchReply(WiFiClient &client) {
+  size_t length = 0;
+  unsigned records = 0;
+  raw_capture::Packet packet;
+  const uint64_t dropped = raw_capture::droppedCount();
+  const uint64_t backpressure = raw_capture::sendBackpressureCount();
+  const uint64_t deviceId = ESP.getEfuseMac();
+  for (unsigned i = 0; i < rawBatchRecords && raw_capture::pop(packet); ++i) {
+    espectre::RawCsiHttpFramePrefix prefix{};
+    prefix.magic = espectre::ESPECTRE_RAW_CSI_RESPONSE_MAGIC;
+    prefix.version = espectre::ESPECTRE_RAW_CSI_PROTOCOL_VERSION;
+    prefix.record_version = espectre::ESPECTRE_RAW_CSI_RECORD_VERSION;
+    prefix.header_len = sizeof prefix;
+    memcpy(prefix.session_id, raw_capture::sessionId, sizeof prefix.session_id);
+    prefix.stream_sequence = packet.sequence;
+    prefix.record_len = sizeof(espectre::RawCsiRecordHeaderV8) + packet.length;
+    prefix.fresh_record_total = ++rawCaptureSentRecords;
+    prefix.raw_drop_total = dropped;
+    prefix.raw_send_backpressure_total = backpressure;
+
+    espectre::RawCsiRecordHeaderV8 record{};
+    record.magic = espectre::RAW_CSI_RECORD_MAGIC;
+    record.version = espectre::RAW_CSI_RECORD_VERSION_V8;
+    record.header_len = sizeof record;
+    record.chip = static_cast<uint8_t>(espectre::RawCsiChipType::ESP32);
+    record.flags = packet.flags;
+    record.seq_num = packet.sequence > UINT32_MAX ? UINT32_MAX : packet.sequence;
+    record.num_subcarriers = packet.length / 2;
+    record.csi_len_bytes = packet.length;
+    record.device_id = deviceId;
+    record.device_ticks_us = packet.capturedAtUs;
+    record.wifi_rx_ts_us = packet.wifiRxTimestampUs;
+    record.channel = packet.channel;
+    record.rssi_dbm = packet.rssi;
+    record.noise_floor_dbm = packet.noiseFloor;
+    record.transport_backpressure_total = dropped;
+    record.fresh_record_total = rawCaptureSentRecords;
+    record.request_accepted_total = record.seq_num;
+    record.phy_mode = packet.phy;
+    record.ltf_type = packet.ltf;
+    record.channel_width = packet.width;
+
+    memcpy(rawCaptureReplyBuffer + length, &prefix, sizeof prefix);
+    length += sizeof prefix;
+    memcpy(rawCaptureReplyBuffer + length, &record, sizeof record);
+    length += sizeof record;
+    memcpy(rawCaptureReplyBuffer + length, packet.csi, packet.length);
+    length += packet.length;
+    ++records;
+  }
+  client.printf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                "Cache-Control: no-store\r\nConnection: close\r\n"
+                "X-Raw-Active: %u\r\nX-Raw-Dropped: %llu\r\n"
+                "X-Raw-Queued: %u\r\nContent-Length: %u\r\n\r\n",
+                engine.rawCaptureActive() ? 1 : 0,
+                static_cast<unsigned long long>(dropped), raw_capture::queuedCount(),
+                static_cast<unsigned>(length));
+  if (length && client.write(rawCaptureReplyBuffer, length) != length)
+    raw_capture::noteTransportDrop(records);
+}
+
 void historyRequest(WiFiClient &client, const char *request) {
   unsigned view, metric;
   int consumed = 0;
@@ -203,6 +269,24 @@ void historyRequest(WiFiClient &client, const char *request) {
 }
 
 void handleWebRequest(WiFiClient &client, const char *request) {
+  if (!strncmp(request, "POST /api/capture/raw/start ", 28)) {
+    if (engine.startRawCapture()) {
+      rawCaptureSentRecords = 0;
+      client.print("HTTP/1.1 202 Accepted\r\nCache-Control: no-store\r\n"
+                   "Connection: close\r\n\r\nRaw CSI capture started; sensing is paused.");
+    } else {
+      client.print("HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n"
+                   "Raw CSI capture unavailable or already active.");
+    }
+  } else if (!strncmp(request, "GET /api/capture/raw/next ", 26)) {
+    rawCaptureBatchReply(client);
+  } else if (!strncmp(request, "POST /api/capture/raw/stop ", 27)) {
+    const bool stopped = engine.stopRawCapture();
+    client.printf("HTTP/1.1 %s\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n%s",
+                  stopped ? "200 OK" : "409 Conflict",
+                  stopped ? "Raw CSI capture stopped; sensing is resuming."
+                          : "No raw CSI capture is active.");
+  } else
 #if defined(CSI_WEB_TELEMETRY) && CSI_WEB_TELEMETRY
   if (!strncmp(request, "GET /api/telemetry ", sizeof("GET /api/telemetry ") - 1)) {
     String json = motionTelemetryJson();

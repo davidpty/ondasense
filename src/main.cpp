@@ -86,6 +86,12 @@ void command(char c) {
     label = (label + 1) % (sizeof(labels) / sizeof(labels[0]));
   else if (c == 's')
     ok = logbook.toggle();
+#ifndef BASELINE
+  else if (c == 'V')
+    history::enableEvaluationCapture(true);
+  else if (c == 'v')
+    history::enableEvaluationCapture(false);
+#endif
   else
     ok = engine.control(c);
 #ifndef BASELINE
@@ -185,6 +191,9 @@ void loop() {
 #endif
   uint32_t t = micros();
   engine.poll();
+#ifndef BASELINE
+  history::drainEvaluationCapture();
+#endif
   work += micros() - t;
   now = millis();
   if (wifiDisconnectCount != seenWifiDisconnects) {
@@ -233,7 +242,7 @@ void loop() {
     if (key && strchr("XYxyZ", key))
       adjustOrientation(key);
 #endif
-    if (strchr("ac+-<>sm0123456789", key) && key)
+    if (strchr("ac+-<>smVv0123456789", key) && key)
       command(key);
   }
   if (now - sample >= 100) {

@@ -273,6 +273,34 @@ effect on quantization constants.
 
 ## Queries and diagnostics
 
+## Laptop capture
+
+`python3 tools/capture.py derived --port /dev/ttyUSB0 --out trial-dir` enables
+an opt-in serial record for each detector evaluation. The `D` CSV rows contain
+device microseconds, mode, readiness, debounced motion state, score, threshold,
+RSSI, input count and up to eight detector inputs. The fixed input columns are
+empty when the active detector does not provide that input or is not ready.
+Queue overflows emit `D_DROP` rows. Serial commands `V` and `v` enable and
+disable this stream.
+
+The tool accepts freeform labels in its terminal and stores them in
+`labels.csv`, aligned to device microseconds using the latest device and host
+timestamps. Detector capture leaves sensing active.
+
+Raw collection uses `POST /api/capture/raw/start`, repeated
+`GET /api/capture/raw/next` requests and `POST /api/capture/raw/stop`. Starting
+raw collection pauses sensing; stopping it resumes the prior sensing setup.
+Each response body is a concatenation of ESPectre raw CSI HTTP frame prefixes,
+version-8 record headers and normalized interleaved I/Q payloads. The response
+headers report whether capture remains active and the number of queue drops.
+The laptop tool saves the byte stream as `raw_csi.bin` and writes decoded
+per-packet metadata and payload bytes as hexadecimal to `raw_csi.csv`.
+
+Run `python3 tools/capture.py decode raw_csi.bin` to regenerate the metadata
+CSV. The tool creates `labels.csv` for raw trials too. If the device loses
+Wi-Fi, ESPectre ends raw collection; the next response reports that the session
+is inactive. Start a new session after Wi-Fi recovers.
+
 `GET /api/history?v=0&m=0` returns the 15-minute event view as a `bars` array
 of `[offset_seconds, duration_seconds, count]` entries. New observations use
 15-second RAM buckets; complete pre-boot minutes use their stored one-minute

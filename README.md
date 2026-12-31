@@ -301,6 +301,39 @@ After Wi-Fi and clock synchronization, the first history entry appears at
 the next completed minute. See the [storage and recovery guide](docs/history.md)
 if the device reports a storage error.
 
+### Laptop sensor capture
+
+Install the optional serial dependency with `python3 -m pip install pyserial`.
+Capture detector evaluations over USB while sensing continues:
+
+```sh
+python3 tools/capture.py derived --port /dev/ttyUSB0 --out movement-trial
+```
+
+Type a movement label in the terminal whenever you change the trial. The tool
+saves detector scores, thresholds, RSSI and every available model input to
+`detector.csv`; `labels.csv` records labels against device time. Press Ctrl+C
+to stop. Detector capture can also be enabled and disabled with serial
+commands `V` and `v`.
+
+Raw CSI capture is a separate mode and pauses motion detection while it runs:
+
+```sh
+python3 tools/capture.py raw --host http://ondasense.local --out raw-trial
+```
+
+It saves lossless framed records to `raw_csi.bin`, decoded packet metadata and
+I/Q bytes to `raw_csi.csv`, and keyboard labels to `labels.csv`. Press Ctrl+C
+to stop and resume sensing. The raw CSI API exposes
+`POST /api/capture/raw/start`, `GET /api/capture/raw/next` and
+`POST /api/capture/raw/stop`. A queue-drop count is reported during capture.
+The decoder can also be run separately with
+`python3 tools/capture.py decode raw-trial/raw_csi.bin`.
+
+The two capture types use different transports: detector evaluations use USB
+serial, and raw CSI uses the Wi-Fi API. Raw CSI capture over USB is not
+currently supported.
+
 ### 4. Open the Dashboard
 
 Once the device has connected to your Wi-Fi network, open:

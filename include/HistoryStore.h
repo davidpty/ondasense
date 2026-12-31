@@ -13,6 +13,57 @@
 #endif
 
 namespace history {
+struct EvaluationCapture {
+  int64_t timestampUs = 0;
+  float score = 0, threshold = 0, inputs[8]{};
+  int8_t rssi = -128;
+  uint8_t count = 0;
+  bool ready = false, motion = false, highAccuracy = false;
+};
+constexpr unsigned evaluationCaptureDepth = 32;
+static EvaluationCapture evaluationCaptureQueue[evaluationCaptureDepth];
+static uint8_t evaluationCaptureHead = 0, evaluationCaptureTail = 0,
+               evaluationCaptureCount = 0;
+static std::atomic<bool> evaluationCaptureEnabled{false};
+static uint32_t evaluationCaptureDropped = 0, evaluationCaptureReportedDrops = 0;
+
+inline void enableEvaluationCapture(bool enabled) {
+  evaluationCaptureEnabled.store(enabled, std::memory_order_release);
+  if (enabled) {
+    evaluationCaptureHead = evaluationCaptureTail = evaluationCaptureCount = 0;
+    evaluationCaptureDropped = evaluationCaptureReportedDrops = 0;
+  }
+}
+
+inline bool popEvaluationCapture(EvaluationCapture &sample) {
+  if (!evaluationCaptureCount) return false;
+  sample = evaluationCaptureQueue[evaluationCaptureTail];
+  evaluationCaptureTail = (evaluationCaptureTail + 1) % evaluationCaptureDepth;
+  --evaluationCaptureCount;
+  return true;
+}
+
+inline void drainEvaluationCapture() {
+  if (!evaluationCaptureEnabled.load(std::memory_order_acquire)) return;
+  EvaluationCapture sample;
+  for (unsigned drained = 0; drained < 16 && popEvaluationCapture(sample); ++drained) {
+    Serial.printf("D,%lld,%s,%u,%u,%.7g,%.7g,%d,%u",
+                  static_cast<long long>(sample.timestampUs),
+                  sample.highAccuracy ? "HA" : "LW", sample.ready ? 1 : 0,
+                  sample.motion ? 1 : 0,
+                  sample.score, sample.threshold, int(sample.rssi), sample.count);
+    for (unsigned i = 0; i < 8; ++i) {
+      Serial.print(',');
+      if (i < sample.count) Serial.print(sample.inputs[i], 7);
+    }
+    Serial.println();
+  }
+  if (evaluationCaptureDropped != evaluationCaptureReportedDrops) {
+    evaluationCaptureReportedDrops = evaluationCaptureDropped;
+    Serial.printf("D_DROP,%lu\n", static_cast<unsigned long>(evaluationCaptureDropped));
+  }
+}
+
 static portMUX_TYPE recentLock = portMUX_INITIALIZER_UNLOCKED;
 static RecentWindow recentWindow;
 
@@ -413,8 +464,29 @@ inline void service(bool ready, bool calibrating, bool connected, uint32_t inter
 } // namespace history
 
 namespace espectre {
-void history_evaluation(int64_t timestamp, bool motion, float score, int8_t rssi,
+void history_evaluation(int64_t timestamp, bool ready, bool motion, float score,
+                        float threshold, int8_t rssi, bool highAccuracy,
                         const float *values, unsigned count) {
+  if (history::evaluationCaptureEnabled.load(std::memory_order_acquire)) {
+    if (history::evaluationCaptureCount == history::evaluationCaptureDepth) {
+      ++history::evaluationCaptureDropped;
+    } else {
+      auto &capture = history::evaluationCaptureQueue[history::evaluationCaptureHead];
+      capture.timestampUs = timestamp;
+      capture.ready = ready;
+      capture.motion = motion;
+      capture.score = score;
+      capture.threshold = threshold;
+      capture.rssi = rssi;
+      capture.highAccuracy = highAccuracy;
+      capture.count = count <= 8 ? count : 0;
+      memset(capture.inputs, 0, sizeof capture.inputs);
+      if (capture.count) memcpy(capture.inputs, values, capture.count * sizeof(float));
+      history::evaluationCaptureHead =
+          (history::evaluationCaptureHead + 1) % history::evaluationCaptureDepth;
+      ++history::evaluationCaptureCount;
+    }
+  }
   if (history::pendingCount == 16) {
     history::lostSamples = true;
     ++history::droppedSamples;

@@ -3,6 +3,7 @@
 #ifndef BASELINE
 #include <ESPectre.h>
 #include <Preferences.h>
+#include "RawCapture.h"
 #endif
 
 struct Reading {
@@ -67,6 +68,18 @@ public:
   bool ready() const { return active && sensor.ready(); }
   bool calibrating() { return active && sensor.runtime().snapshot().calibrating; }
   uint32_t intervalMs() { return sensor.runtime().effective_config().evaluation_interval_ms; }
+  bool startRawCapture() {
+    if (!active) return false;
+    raw_capture::beginSession();
+    return sensor.runtime().start_raw_collection(raw_capture::enqueue, nullptr);
+  }
+  bool stopRawCapture() {
+    return active && sensor.runtime().stop_raw_collection();
+  }
+  bool rawCaptureActive() {
+    return active && sensor.runtime().operation_state() ==
+        espectre::RuntimeOperationState::RAW_COLLECTION;
+  }
 #endif
   Reading read() {
     Reading s;
