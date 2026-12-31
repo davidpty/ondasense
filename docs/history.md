@@ -273,13 +273,16 @@ effect on quantization constants.
 
 ## Queries and diagnostics
 
-`GET /api/history?v=0&m=0` returns the UTC end in epoch seconds, bin step
-in seconds and a `history` array. Views 0–4 select 1H, 6H, 24H, 7D and 31D.
-Metrics 0–4 select events, seconds, peak probability percent, average
-probability percent and coverage percent. Bins sum counts and duration,
-take the maximum peak, weight average probability by recorded coverage and
-divide coverage by elapsed bin length. An entirely missing bin returns
-`null`. A bin spanning detector modes has no comparable probability.
+`GET /api/history?v=0&m=0` returns the 15-minute event view as a `bars` array
+of `[offset_seconds, duration_seconds, count]` entries. New observations use
+15-second RAM buckets; complete pre-boot minutes use their stored one-minute
+counts. Other requests return an epoch-second end, bin step in seconds and a
+`history` array. Views 1–5 select 1H, 6H, 24H, 7D and 31D. Metrics 0–4 select
+events, seconds, peak probability percent, average probability percent and
+coverage percent. Bins sum counts and duration, take the maximum peak, weight
+average probability by recorded coverage and divide coverage by elapsed bin
+length. An entirely missing bin returns `null`. A bin spanning detector modes
+has no comparable probability.
 
 `GET /api/history.csv` streams retained records. Append
 `?from=20261201&to=20261231` for inclusive local dates. Each row includes

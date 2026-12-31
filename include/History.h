@@ -338,7 +338,9 @@ public:
       }
     }
   }
-  bool sample(const Sample &s, uint32_t intervalUs) {
+  bool sample(const Sample &s, uint32_t intervalUs, bool *accepted = nullptr) {
+    if (accepted)
+      *accepted = false;
     if (!minute || s.timestamp < cursor || !intervalUs ||
         (known && s.timestamp == previous.timestamp))
       return false;
@@ -352,6 +354,8 @@ public:
     const bool event = known && !previous.motion && s.motion;
     if (event)
       ++current.events;
+    if (accepted)
+      *accepted = true;
     previous = s;
     known = true;
     // An evaluation occurs on the first admitted packet after the cadence

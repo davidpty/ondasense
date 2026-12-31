@@ -176,20 +176,23 @@ The ranges wrap around at either end.
 | View | Time per bar |
 |------|--------------|
 | Live | Live motion score |
-| 15 min | 1 minute |
+| 15 min | 15 seconds for new data; stored data remains at 1 minute |
 | 1 hour | 5 minutes |
 | 6 hours | 15 minutes |
 | 24 hours | 1 hour |
 | 7 days | 6 hours |
 | 31 days | 1 day |
 
-The dashboard starts with motion events. You can also show motion duration,
-peak or average motion probability, and monitoring coverage. A gray mark
-indicates unavailable data. A blue line at zero indicates monitored time
-with no activity. Probability is the detector's confidence in motion.
+History graphs show confirmed motion events. Zero-event bars indicate
+monitored intervals without motion; buckets without usable data are
+unavailable.
+
+The 15-minute view keeps 15-second event counts in RAM and resets that detail
+after reboot. Stored pre-reboot data remains visible at its one-minute
+resolution.
 
 Open **History storage** to export a CSV. Leave both dates blank for
-all retained history or enter an inclusive local date range as `DD/MM/YYYY`.
+all retained history or choose an inclusive local date range with the date pickers.
 CSV timestamps use the configured `CSI_UTC_OFFSET_SECONDS` offset. Resetting
 history requires confirmation and preserves device settings.
 

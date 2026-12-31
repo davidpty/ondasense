@@ -103,6 +103,13 @@ struct Query {
     binCount = profile.binCount;
     cursor = end - uint32_t(binMinutes) * binCount;
   }
+  void startWindow(uint32_t finish, uint8_t range, Metric choice,
+                   uint16_t widthMinutes, uint16_t count) {
+    start(finish, range, choice);
+    binMinutes = widthMinutes;
+    binCount = count;
+    cursor = end - uint32_t(binMinutes) * binCount;
+  }
   bool step() {
     const uint32_t cutoff = firstMinute(end, retention);
     for (int i = 0; i < 64 && cursor < end; ++i) {
@@ -121,6 +128,119 @@ struct Query {
     return true;
   }
 };
+constexpr uint16_t noData = UINT16_MAX;
+constexpr uint32_t recentBinSeconds = 15, recentWindowSeconds = 15 * 60;
+constexpr unsigned maxPlotBars = recentWindowSeconds / recentBinSeconds;
+struct PlotBar {
+  uint32_t offsetSeconds = 0, durationSeconds = 0;
+  uint16_t value = noData;
+};
+struct Plot {
+  uint32_t end = 0, durationSeconds = 0;
+  uint8_t view = 0;
+  uint16_t binCount = 0;
+  PlotBar bars[maxPlotBars]{};
+};
+struct RecentBucket {
+  uint32_t start = UINT32_MAX;
+  uint16_t events = 0;
+  bool observed = false;
+};
+struct RecentSnapshot {
+  RecentBucket buckets[recentWindowSeconds / recentBinSeconds]{};
+  uint32_t startedAt = 0, version = 0, now = 0;
+};
+// Keeps only post-start 15-second event buckets; storage remains minute-based.
+class RecentWindow {
+  RecentBucket buckets[recentWindowSeconds / recentBinSeconds]{};
+  uint32_t startedAt = 0, revision = 0;
+
+public:
+  void reset(uint32_t start) {
+    for (auto &bucket : buckets) {
+      bucket = {};
+      bucket.start = UINT32_MAX;
+    }
+    startedAt = start;
+    ++revision;
+  }
+  void advance(uint32_t epochSeconds) {
+    const uint32_t start = epochSeconds / recentBinSeconds * recentBinSeconds;
+    const unsigned index = (start / recentBinSeconds) %
+                           (recentWindowSeconds / recentBinSeconds);
+    auto &bucket = buckets[index];
+    if (bucket.start != start) {
+      bucket.start = start;
+      bucket.events = 0;
+      bucket.observed = false;
+      ++revision;
+    }
+  }
+  void record(uint32_t epochSeconds, bool event) {
+    const uint32_t start = epochSeconds / recentBinSeconds * recentBinSeconds;
+    const unsigned index = (start / recentBinSeconds) %
+                           (recentWindowSeconds / recentBinSeconds);
+    auto &bucket = buckets[index];
+    if (bucket.start != start) {
+      bucket.start = start;
+      bucket.events = 0;
+      bucket.observed = false;
+      ++revision;
+    }
+    if (!bucket.observed) {
+      bucket.observed = true;
+      ++revision;
+    }
+    if (event && bucket.events < noData - 1) {
+      ++bucket.events;
+      ++revision;
+    }
+  }
+  RecentSnapshot snapshot(uint32_t now) const {
+    RecentSnapshot result;
+    memcpy(result.buckets, buckets, sizeof buckets);
+    result.startedAt = startedAt;
+    result.version = revision;
+    result.now = now;
+    return result;
+  }
+  uint32_t startTime() const { return startedAt; }
+  uint32_t version() const { return revision; }
+};
+// Use stored minute counts only for complete minutes before the RAM window began.
+inline Plot makeRecentPlot(const Query &minutes, const RecentSnapshot &recent) {
+  Plot result;
+  result.view = 1;
+  result.end = (recent.now + recentBinSeconds - 1) / recentBinSeconds * recentBinSeconds;
+  result.durationSeconds = recentWindowSeconds;
+  const uint32_t start = result.end - recentWindowSeconds;
+  const uint32_t storedStartMinute = minutes.end - minutes.binCount;
+  for (uint32_t at = start; at < result.end;) {
+    uint32_t span = recentBinSeconds;
+    uint16_t value = noData;
+    const bool fullStoredMinute = at % 60 == 0 && at + 60 <= result.end &&
+                                  recent.startedAt && at + 60 <= recent.startedAt;
+    if (fullStoredMinute) {
+      span = 60;
+      const uint32_t minute = at / 60;
+      if (minute >= storedStartMinute && minute - storedStartMinute < minutes.binCount) {
+        const float count = minutes.values[minute - storedStartMinute];
+        if (isfinite(count)) value = uint16_t(count);
+      }
+    } else if (recent.startedAt && at + recentBinSeconds > recent.startedAt) {
+      const unsigned index = (at / recentBinSeconds) %
+                             (recentWindowSeconds / recentBinSeconds);
+      const auto &bucket = recent.buckets[index];
+      if (bucket.start == at && bucket.observed) value = bucket.events;
+    }
+    auto &bar = result.bars[result.binCount++];
+    bar.offsetSeconds = at - start;
+    bar.durationSeconds = span;
+    bar.value = value;
+    at += span;
+  }
+  return result;
+}
 
 // The worker owns all filesystem handles. The initial index is built in
 // small slices. Thereafter each minute adds one slot and ages three slots.

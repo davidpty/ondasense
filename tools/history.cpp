@@ -306,6 +306,40 @@ static void alignedWindowTest() {
   assert(axisLabelVisible(4, 28, 0));
   assert(!axisLabelVisible(4, 27, 0));
   assert(Query::alignedEnd(now + 9, 0) == now + 10);
+
+  RecentWindow recent;
+  recent.reset(900);
+  recent.record(900, true);
+  recent.record(914, false);
+  recent.record(915, false);
+  Query minutes;
+  minutes.end = 20;
+  minutes.binCount = 15;
+  for (unsigned i = 0; i < minutes.binCount; ++i) minutes.values[i] = i;
+  minutes.values[3] = NAN;
+  auto snapshot = recent.snapshot(1190);
+  Plot mixed = makeRecentPlot(minutes, snapshot);
+  assert(mixed.end == 1200 && mixed.durationSeconds == 900 && mixed.binCount == 30);
+  assert(mixed.bars[0].offsetSeconds == 0 && mixed.bars[0].durationSeconds == 60 &&
+         mixed.bars[0].value == 0);
+  assert(mixed.bars[3].durationSeconds == 60 && mixed.bars[3].value == noData);
+  assert(mixed.bars[10].offsetSeconds == 600 && mixed.bars[10].durationSeconds == 15 &&
+         mixed.bars[10].value == 1);
+  assert(mixed.bars[11].durationSeconds == 15 && mixed.bars[11].value == 0);
+  uint32_t totalSpan = 0;
+  for (const auto &bar : mixed.bars) totalSpan += bar.durationSeconds;
+  assert(totalSpan == recentWindowSeconds);
+  recent.record(1800, true);
+  snapshot = recent.snapshot(1810);
+  const auto &wrapped = snapshot.buckets[(900 / recentBinSeconds) %
+                                          (recentWindowSeconds / recentBinSeconds)];
+  assert(wrapped.start == 1800 && wrapped.events == 1 && wrapped.observed);
+  recent.reset(2100);
+  recent.advance(2130);
+  snapshot = recent.snapshot(2140);
+  const auto &unobserved = snapshot.buckets[(2130 / recentBinSeconds) %
+                                             (recentWindowSeconds / recentBinSeconds)];
+  assert(unobserved.start == 2130 && !unobserved.observed && !unobserved.events);
 }
 
 static void fileTest() {

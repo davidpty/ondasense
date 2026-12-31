@@ -7,6 +7,9 @@ struct Transfer {
   WiFiClient client;
   std::atomic<bool> active{false};
   Query query;
+#ifdef CYD
+  RecentSnapshot recent;
+#endif
   Reader reader;
   uint32_t cursor = 0, end = 0, lastProgress = 0;
   size_t offset = 0, length = 0;
@@ -41,7 +44,18 @@ inline bool startTransfer(WiFiClient &client, uint8_t view, Metric metric, uint3
   t.started = t.final = false;
   t.offset = t.length = 0;
   t.lastProgress = millis();
-  if (!csv) t.query.startAligned(now, view, metric);
+  if (!csv) {
+#ifdef CYD
+    if (view == 0 && metric == Events) {
+      t.query.startWindow(now, view, metric, 1, 15);
+      t.recent = recentSnapshot();
+    } else {
+      t.query.startAligned(now, view, metric);
+    }
+#else
+    t.query.startAligned(now, view, metric);
+#endif
+  }
   t.active = true;
   return true;
 }
@@ -66,21 +80,50 @@ inline bool transferStep() {
         return true;
       }
       const auto &q = t.query;
-      t.length = snprintf(t.buffer, sizeof t.buffer,
-                          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: "
-                          "no-store\r\nConnection: close\r\n\r\n"
-                          "{\"end\":%lu,\"step\":%u,\"history\":[",
-                          (unsigned long)q.end * 60, q.binMinutes * 60);
-      for (unsigned i = 0; i < q.binCount; ++i) {
-        const float value = q.values[i];
-        const size_t remaining = sizeof t.buffer - t.length;
-        int written = snprintf(t.buffer + t.length, remaining,
-                               isfinite(value) ? "%s%.2f" : "%snull", i ? "," : "", double(value));
-        if (written < 0 || size_t(written) + 2 > remaining) {
-          cancelTransfer();
-          return false;
+#ifdef CYD
+      Plot recentPlot;
+      const bool detailed = q.view == 0 && q.metric == Events;
+      if (detailed) recentPlot = makeRecentPlot(q, t.recent);
+      if (detailed) {
+        t.length = snprintf(t.buffer, sizeof t.buffer,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: "
+                            "no-store\r\nConnection: close\r\n\r\n"
+                            "{\"end\":%lu,\"duration\":%lu,\"bars\":[",
+                            (unsigned long)recentPlot.end,
+                            (unsigned long)recentPlot.durationSeconds);
+        for (unsigned i = 0; i < recentPlot.binCount; ++i) {
+          const auto &bar = recentPlot.bars[i];
+          const size_t remaining = sizeof t.buffer - t.length;
+          int written = snprintf(t.buffer + t.length, remaining,
+                                 bar.value == noData ? "%s[%lu,%lu,null]" : "%s[%lu,%lu,%u]",
+                                 i ? "," : "", (unsigned long)bar.offsetSeconds,
+                                 (unsigned long)bar.durationSeconds, unsigned(bar.value));
+          if (written < 0 || size_t(written) + 2 > remaining) {
+            cancelTransfer();
+            return false;
+          }
+          t.length += written;
         }
-        t.length += written;
+      } else
+#endif
+      {
+        t.length = snprintf(t.buffer, sizeof t.buffer,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: "
+                            "no-store\r\nConnection: close\r\n\r\n"
+                            "{\"end\":%lu,\"step\":%u,\"history\":[",
+                            (unsigned long)q.end * 60, q.binMinutes * 60);
+        for (unsigned i = 0; i < q.binCount; ++i) {
+          const float value = q.values[i];
+          const size_t remaining = sizeof t.buffer - t.length;
+          int written = snprintf(t.buffer + t.length, remaining,
+                                 isfinite(value) ? "%s%.2f" : "%snull", i ? "," : "",
+                                 double(value));
+          if (written < 0 || size_t(written) + 2 > remaining) {
+            cancelTransfer();
+            return false;
+          }
+          t.length += written;
+        }
       }
       size_t remaining = sizeof t.buffer - t.length;
       int written = snprintf(t.buffer + t.length, remaining, "],\"axis\":[");
@@ -90,7 +133,12 @@ inline bool transferStep() {
       }
       t.length += written;
       AxisMark marks[32];
-      const unsigned markCount = axisMarks(q.view, q.end, marks);
+#ifdef CYD
+      const uint32_t axisEnd = detailed ? recentPlot.end / 60 : q.end;
+#else
+      const uint32_t axisEnd = q.end;
+#endif
+      const unsigned markCount = axisMarks(q.view, axisEnd, marks);
       for (unsigned i = 0; i < markCount; ++i) {
         remaining = sizeof t.buffer - t.length;
         written = snprintf(t.buffer + t.length, remaining, "%s[%u,\"%s\"]", i ? "," : "",

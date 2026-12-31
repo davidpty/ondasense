@@ -13,13 +13,48 @@
 #endif
 
 namespace history {
-struct Plot {
-  uint32_t end = 0;
-  uint8_t view = 0;
-  uint16_t binCount = 0, binMinutes = 0;
-  uint16_t values[maxBins]{};
-};
-constexpr uint16_t noData = UINT16_MAX;
+static portMUX_TYPE recentLock = portMUX_INITIALIZER_UNLOCKED;
+static RecentWindow recentWindow;
+
+inline void resetRecent(uint32_t startedAt) {
+  portENTER_CRITICAL(&recentLock);
+  recentWindow.reset(startedAt);
+  portEXIT_CRITICAL(&recentLock);
+}
+
+inline void recordRecentSample(uint32_t epochSeconds, bool event) {
+  portENTER_CRITICAL(&recentLock);
+  recentWindow.record(epochSeconds, event);
+  portEXIT_CRITICAL(&recentLock);
+}
+
+inline void advanceRecent(uint32_t epochSeconds) {
+  portENTER_CRITICAL(&recentLock);
+  recentWindow.advance(epochSeconds);
+  portEXIT_CRITICAL(&recentLock);
+}
+
+inline RecentSnapshot recentSnapshot() {
+  const uint32_t now = time(nullptr);
+  portENTER_CRITICAL(&recentLock);
+  RecentSnapshot result = recentWindow.snapshot(now);
+  portEXIT_CRITICAL(&recentLock);
+  return result;
+}
+
+inline uint32_t recentStartTime() {
+  portENTER_CRITICAL(&recentLock);
+  const uint32_t result = recentWindow.startTime();
+  portEXIT_CRITICAL(&recentLock);
+  return result;
+}
+
+inline uint32_t currentRecentVersion() {
+  portENTER_CRITICAL(&recentLock);
+  const uint32_t result = recentWindow.version();
+  portEXIT_CRITICAL(&recentLock);
+  return result;
+}
 
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static Statistics published;
@@ -75,6 +110,7 @@ inline void reset() {
   pendingCount = 0;
   clockMinute = 0;
   lastLiveMotion = 0;
+  resetRecent(0);
   resetRequested = true;
 }
 
@@ -115,7 +151,8 @@ static void storageTask(void *) {
 #ifdef CYD
   Query plot;
   uint8_t activeView = 0;
-  uint32_t plotted = 0;
+  uint32_t plotted = 0, plottedRecent = UINT32_MAX, activeRecentVersion = 0;
+  RecentSnapshot activeRecent;
 #endif
   for (;;) {
     if (stats.status == Status::Starting) {
@@ -165,6 +202,7 @@ static void storageTask(void *) {
       plot.reader.clear();
       activeView = 0;
       plotted = 0;
+      plottedRecent = UINT32_MAX;
       portENTER_CRITICAL(&lock);
       screenPlot = {};
       ++plotRevision;
@@ -249,27 +287,44 @@ static void storageTask(void *) {
       plot.reader.clear();
       activeView = 0;
     }
-    if (view && now && !activeView && (view != screenPlot.view || plotted != now)) {
+    const uint32_t recentVersion = currentRecentVersion();
+    if (view && now && !activeView &&
+        (view != screenPlot.view || plotted != now ||
+         (view == 1 && plottedRecent != recentVersion))) {
       activeView = view;
-      plot.startAligned(now, view - 1, Events);
+      if (view == 1) {
+        plot.startWindow(now, 0, Events, 1, 15);
+        activeRecent = recentSnapshot();
+        activeRecentVersion = activeRecent.version;
+      } else {
+        plot.startAligned(now, view - 1, Events);
+      }
     }
     if (activeView) {
       busy = true;
       if (plot.step()) {
         Plot result;
-        result.view = activeView;
-        result.end = plot.end;
-        result.binCount = plot.binCount;
-        result.binMinutes = plot.binMinutes;
-        for (unsigned i = 0; i < plot.binCount; ++i) {
-          float x = plot.values[i];
-          result.values[i] = !isfinite(x) ? noData : x >= noData ? noData - 1 : uint16_t(x);
+        if (activeView == 1) {
+          result = makeRecentPlot(plot, activeRecent);
+        } else {
+          result.view = activeView;
+          result.end = plot.end * 60;
+          result.durationSeconds = uint32_t(plot.binCount) * plot.binMinutes * 60;
+          result.binCount = plot.binCount;
+          for (unsigned i = 0; i < plot.binCount; ++i) {
+            auto &bar = result.bars[i];
+            const float x = plot.values[i];
+            bar.offsetSeconds = i * uint32_t(plot.binMinutes) * 60;
+            bar.durationSeconds = uint32_t(plot.binMinutes) * 60;
+            bar.value = !isfinite(x) ? noData : x >= noData ? noData - 1 : uint16_t(x);
+          }
         }
         portENTER_CRITICAL(&lock);
         screenPlot = result;
         ++plotRevision;
         portEXIT_CRITICAL(&lock);
         plotted = now;
+        plottedRecent = activeRecentVersion;
         activeView = 0;
       }
     }
@@ -309,7 +364,9 @@ inline void service(bool ready, bool calibrating, bool connected, uint32_t inter
     timeval tv{};
     gettimeofday(&tv, nullptr);
     const int64_t utc = int64_t(tv.tv_sec) * 1000000 + tv.tv_usec;
-    if (recorder.sync(now, utc)) {
+    const bool correction = recorder.sync(now, utc);
+    if (correction || !recentStartTime()) resetRecent(uint32_t(utc / 1000000));
+    if (correction) {
       allowExpiry = false;
       lastLiveMotion = 0;
       pendingCount = 0;
@@ -319,6 +376,8 @@ inline void service(bool ready, bool calibrating, bool connected, uint32_t inter
     lastSync = sync;
     lastCheck = now;
   }
+  if (recorder.activeMinute())
+    advanceRecent(uint32_t(recorder.wallTime(now) / 1000000));
   if (calibrating)
     recorder.mark(Calibration);
   if (!connected)
@@ -332,7 +391,11 @@ inline void service(bool ready, bool calibrating, bool connected, uint32_t inter
         recorder.invalidate(Missing);
         continue;
       }
-      if (recorder.sample(s, intervalMs * 1000))
+      bool accepted = false;
+      const bool event = recorder.sample(s, intervalMs * 1000, &accepted);
+      if (accepted)
+        recordRecentSample(uint32_t(recorder.wallTime(s.timestamp) / 1000000), event);
+      if (event)
         lastLiveMotion = recorder.wallTime(s.timestamp) / 1000000;
     }
   }

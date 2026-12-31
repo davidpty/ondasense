@@ -10,6 +10,7 @@ constexpr uint8_t graphGridColor = 0x49;
 uint8_t nextGraphMask[graphMaskBytes]{};
 uint8_t displayedGraphMask[graphMaskBytes]{};
 uint8_t historyGraphValues[graphWidth]{};
+bool historyGraphGap[graphWidth]{};
 uint8_t displayView = 0; // LIVE, 15M, 1H, 6H, 24H, 7D, 31D
 float graphPeak = 1.f;
 uint32_t historyGraphPeak = 1;
@@ -46,6 +47,7 @@ void prepareGraphData() {
   graphPeak = 1.f;
   historyGraphPeak = 1;
   memset(historyGraphValues, 0, sizeof historyGraphValues);
+  memset(historyGraphGap, 0, sizeof historyGraphGap);
   historyGraphTimeValid = false;
 
   historyGraphEndEpoch = 0;
@@ -63,16 +65,23 @@ void prepareGraphData() {
     }
     return;
   }
-  historyGraphEndEpoch = plot.end*60;
+  historyGraphEndEpoch = plot.end;
   historyGraphSlots = plot.binCount;
   historyGraphTimeValid = true;
   for (unsigned i = 0; i < historyGraphSlots; ++i)
-    if (plot.values[i] != history::noData)
-      historyGraphPeak = max(historyGraphPeak, uint32_t(plot.values[i]));
-  for (unsigned x = 0; x < graphWidth; ++x) {
-    const auto count = plot.values[x*historyGraphSlots/graphWidth];
-    historyGraphValues[x] = count == history::noData ? 255 :
-        max(1u, unsigned(uint32_t(count)*graphValueMax/historyGraphPeak));
+    if (plot.bars[i].value != history::noData)
+      historyGraphPeak = max(historyGraphPeak, uint32_t(plot.bars[i].value));
+  for (unsigned i = 0; i < historyGraphSlots; ++i) {
+    const auto &bar = plot.bars[i];
+    const unsigned first = uint64_t(bar.offsetSeconds) * graphWidth / plot.durationSeconds;
+    const unsigned after = uint64_t(bar.offsetSeconds + bar.durationSeconds) *
+                           graphWidth / plot.durationSeconds;
+    const uint8_t value = bar.value == history::noData ? 255 :
+        max(1u, unsigned(uint32_t(bar.value) * graphValueMax / historyGraphPeak));
+    for (unsigned x = first; x < after && x < graphWidth; ++x) {
+      historyGraphValues[x] = value;
+      historyGraphGap[x] = after - first >= 2 && x + 1 == after;
+    }
   }
 }
 
@@ -117,14 +126,7 @@ bool chart() {
       }
     } else {
       for (unsigned x = 0; x < graphWidth; ++x) {
-        bool inBar = true;
-        if (historyGraphSlots) {
-          const uint32_t slot = uint32_t(x) * historyGraphSlots / graphWidth;
-          const unsigned slotStart = slot * graphWidth / historyGraphSlots;
-          const unsigned slotEnd = (slot + 1) * graphWidth / historyGraphSlots;
-          inBar = slotEnd - slotStart < 2 || x + 1 < slotEnd;
-        }
-        if (!inBar) continue;
+        if (historyGraphGap[x]) continue;
         const unsigned level = historyGraphValues[x];
         if (level == 255) {
           for (unsigned y = 0; y < 4; ++y)
